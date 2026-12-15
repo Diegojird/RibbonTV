@@ -1,0 +1,29 @@
+QWidget { background-color: #0f1117; color: #e2e8f0; font-family: "Segoe UI"; font-size: 14px; }
+QLabel#title { color: #818cf8; font-size: 36px; font-weight: bold; }
+QLabel#muted { color: #94a3b8; }
+QLabel#deviceInfo { color: #e2e8f0; font-size: 17px; }
+QFrame#card { background-color: #181b24; border: 1px solid #303544; border-radius: 12px; }
+QFrame#card QLabel { background: transparent; }
+QLabel#cardTitle { font-weight: bold; color: #cbd5e1; }
+QLabel#metric { font-size: 32px; font-weight: bold; color: #a5b4fc; }
+QPushButton { background: #4f46e5; border: none; border-radius: 8px; padding: 12px 16px; font-weight: bold; }
+QPushButton:hover { background: #6366f1; }
+QPushButton:disabled { background: #303544; color: #94a3b8; }
+QComboBox { background: #181b24; border: 1px solid #303544; border-radius: 8px; padding: 10px; }
+QComboBox QAbstractItemView { background: #181b24; selection-background-color: #4f46e5; }
+QProgressBar { background: #303544; border: none; border-radius: 5px; min-height: 10px; max-height: 10px; }
+QProgressBar::chunk { background: #818cf8; border-radius: 5px; }
+
+QLineEdit { background: #181b24; border: 1px solid #303544; border-radius: 8px; padding: 10px; }
+QLineEdit:disabled { color: #94a3b8; }
+
+QLabel#remoteTitle { font-size: 25px; color: #a5b4fc; font-weight: bold; }
+QPushButton#remoteKey { background: #24293a; border: 1px solid #41485e; padding: 9px; }
+QPushButton#remoteKey:hover { background: #4f46e5; }
+QPushButton#remoteKey:disabled { background: #181b24; color: #64748b; }
+
+QTableWidget { background: #181b24; border: 1px solid #303544; gridline-color: #303544; selection-background-color: #373c71; selection-color: #ffffff; }
+QHeaderView::section { background: #24293a; color: #cbd5e1; border: 1px solid #303544; padding: 7px; }
+QPushButton#dangerButton { background: #7f2939; }
+QPushButton#dangerButton:hover { background: #a8384b; }
+QPushButton#dangerButton:disabled { background: #303544; color: #94a3b8; }
