@@ -1,12 +1,90 @@
 """On-demand screenshots. No files or settings are written to Android TV."""
 from datetime import datetime
+from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QProcess, QSaveFile, QIODevice, QTimer, Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QByteArray, QProcess, QSaveFile, QIODevice, QTimer, Qt, QSize, QRectF, QSettings, QStandardPaths
+from PySide6.QtGui import QImage, QPixmap, QIcon, QPainter, QBrush
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout,
-                               QLabel, QPushButton, QSizePolicy, QVBoxLayout)
+                               QLabel, QPushButton, QSizePolicy, QVBoxLayout, QToolButton, QGridLayout, QScrollArea, QWidget, QFrame)
 
+from ui.cinema import panel
+from ui.obsidian import ResponsiveRow, icon
+from ui.chrome import QMessageBox
 from core.screenshots import capture_args, png_dimensions, MAX_PNG_BYTES
+
+
+class CapturePreview(QLabel):
+    """Use the actual capture aspect ratio, so a wide image can fill its panel.
+
+    The gallery keeps the original PNG bytes; only display pixmaps are scaled.
+    """
+    EMPTY = 'Pulsa Capturar pantalla para obtener una imagen de tu TV.'
+    INSET = 4  # logical pixels inside the preview frame
+    RADIUS = 12  # match the inner curve of the 15 px frame
+
+    def __init__(self):
+        super().__init__(self.EMPTY)
+        self.source = QImage()
+        self.render_key = None
+        self.setObjectName('cinemaPreview')
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWordWrap(True)
+        self.setMinimumWidth(240)
+        self.setMinimumHeight(180)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def set_source(self, image):
+        self.source = image
+        self.render_key = None
+        if image.isNull():
+            self.clear()
+            self.setText(self.EMPTY)
+        self.fit_image()
+
+    def fit_image(self):
+        width = self.width()
+        if width < 200:
+            return
+        # Reserve a true 16:9 canvas for typical TVs, and bound unusually tall
+        # images so their complete contents remain visible without a giant page.
+        aspect = 9/16 if self.source.isNull() else self.source.height()/self.source.width()
+        aspect = max(.42, min(.78, aspect))
+        content = self.contentsRect()
+        usable_width = max(1, content.width()-2*self.INSET)
+        vertical_frame = self.height()-content.height()
+        target_height = max(170, round(usable_width*aspect)+vertical_frame+2*self.INSET)
+        if self.minimumHeight() != target_height or self.maximumHeight() != target_height:
+            self.setFixedHeight(target_height)
+        if self.source.isNull():
+            return
+        size = self.contentsRect().size()
+        if size.width() > 0 and size.height() > 0:
+            key = (self.source.cacheKey(), size.width(), size.height(), self.devicePixelRatioF())
+            if key != self.render_key:
+                self.render_key = key
+                ratio = self.devicePixelRatioF()
+                scaled = QPixmap.fromImage(self.source).scaled(
+                    max(1,round((size.width()-2*self.INSET)*ratio)),
+                    max(1,round((size.height()-2*self.INSET)*ratio)),
+                    Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                # Paint only the display copy. Keep the original image and PNG
+                # untouched for saving, clipboard and the enlarged viewer.
+                rounded = QPixmap(scaled.size())
+                rounded.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(rounded)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(scaled))
+                radius = min(self.RADIUS*ratio, scaled.width()/2, scaled.height()/2)
+                painter.drawRoundedRect(
+                    QRectF(0,0,scaled.width(),scaled.height()), radius, radius)
+                painter.end()
+                rounded.setDevicePixelRatio(ratio)
+                self.setPixmap(rounded)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_image()
 
 
 class ScreenshotsDialog(QDialog):
@@ -17,6 +95,11 @@ class ScreenshotsDialog(QDialog):
         self.data = b''
         self.image = QImage()
         self.buffer = bytearray()
+        self.recent = []
+        self.thumb_buttons = []
+        self.selected_index = -1
+        self.settings = QSettings('RibbonTV','Captures')
+        self.folder = self.settings.value('folder', QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)) or str(Path.home())
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.capture_timeout)
@@ -24,31 +107,101 @@ class ScreenshotsDialog(QDialog):
         self.resize(900, 690)
         self.setMinimumSize(560, 440)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(6)
         title = QLabel('Capturas de pantalla')
         title.setObjectName('remoteTitle')
         layout.addWidget(title)
         layout.addWidget(QLabel(f'Dispositivo: {serial}'))
-        self.preview = QLabel('Pulsa Capturar pantalla para obtener una imagen de tu TV.')
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setWordWrap(True)
-        self.preview.setMinimumSize(200, 160)
-        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.preview.setStyleSheet('background: #181b24; border: 1px solid #303544; border-radius: 10px;')
-        layout.addWidget(self.preview, 1)
+        preview_frame, preview_layout = panel()
+        preview_layout.setContentsMargins(10,8,10,8)
+        preview_layout.setSpacing(6)
+        self.preview = CapturePreview()
+        preview_layout.addWidget(self.preview)
+        self.full_button = QPushButton('Ampliar imagen')
+        info, info_layout = panel('Información de captura','display')
+        info_layout.setContentsMargins(12,8,12,8)
+        info_layout.setSpacing(6)
+        grid = QGridLayout()
+        grid.setColumnStretch(1,1)
+        self.capture_fields={}
+        for i,key in enumerate(('Resolución','Formato','Tamaño','Fecha','Hora')):
+            label=QLabel(key)
+            label.setObjectName('cinemaField')
+            value=QLabel('—')
+            value.setObjectName('cinemaValue')
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(label,i,0)
+            grid.addWidget(value,i,1)
+            self.capture_fields[key]=value
+        info_layout.addLayout(grid)
         self.details = QLabel('Sin captura')
         self.details.setObjectName('muted')
-        layout.addWidget(self.details)
-        row = QHBoxLayout()
-        self.capture_button = QPushButton('Capturar pantalla')
-        self.save_button = QPushButton('Guardar PNG')
+        self.details.hide()
+        self.capture_button = QPushButton(icon('screenshots'),'Capturar pantalla')
+        self.capture_button.setObjectName('cinemaPrimary')
+        self.save_button = QPushButton(icon('backups'),'Guardar PNG')
         self.copy_button = QPushButton('Copiar imagen')
         self.cancel_button = QPushButton('Cancelar captura')
-        for button in (self.capture_button, self.save_button, self.copy_button, self.cancel_button):
+        self.delete_button = QPushButton(icon('uninstall'),'Eliminar de la galería')
+        for button in (self.capture_button,self.save_button,self.copy_button,self.cancel_button,self.delete_button,self.full_button):
             button.setAutoDefault(False)
-            row.addWidget(button)
-        layout.addLayout(row)
+        info_layout.addWidget(self.capture_button)
+        info_layout.addWidget(self.full_button)
+        info_layout.addWidget(self.save_button)
+        info_layout.addWidget(self.copy_button)
+        info_layout.addWidget(self.delete_button)
+        info_layout.addWidget(self.cancel_button)
+        primary=ResponsiveRow(threshold=720)
+        preview_column=QWidget()
+        preview_column.setObjectName('transparentPanel')
+        previews=QVBoxLayout(preview_column)
+        previews.setContentsMargins(0,0,0,0)
+        previews.setSpacing(8)
+        previews.addWidget(preview_frame)
+        actions_column=QWidget()
+        actions_column.setObjectName('transparentPanel')
+        actions_column.setMinimumWidth(235)
+        actions=QVBoxLayout(actions_column)
+        actions.setContentsMargins(0,0,0,0)
+        actions.setSpacing(8)
+        actions.addWidget(info)
+        primary.add(preview_column, 7)
+        primary.add(actions_column,3)
+        layout.addWidget(primary)
+        gallery, gallery_layout=panel('Capturas de esta sesión','screenshots')
+        gallery_layout.setContentsMargins(12,7,12,7)
+        gallery_layout.setSpacing(5)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedHeight(90)
+        scroll.horizontalScrollBar().rangeChanged.connect(
+            lambda low, high: scroll.setFixedHeight(108 if high > low else 90))
+        container=QWidget()
+        container.setObjectName('transparentPanel')
+        self.thumbs=QHBoxLayout(container)
+        self.thumbs.setContentsMargins(0,0,0,0)
+        self.thumbs.addStretch(1)
+        scroll.setWidget(container)
+        gallery_layout.addWidget(scroll)
+        previews.addWidget(gallery)
+        previews.addStretch(1)
+        folder, folder_layout=panel('Carpeta de destino','backups')
+        folder_layout.setContentsMargins(12,7,12,7)
+        folder_layout.setSpacing(5)
+        self.folder_label=QLabel(str(self.folder))
+        self.folder_label.setWordWrap(True)
+        self.folder_label.setObjectName('muted')
+        folder_layout.addWidget(self.folder_label)
+        self.folder_button=QPushButton('Elegir carpeta')
+        folder_layout.addWidget(self.folder_button)
+        actions.addWidget(folder)
+        self.close_button = QPushButton('Volver al Dashboard')
+        self.close_button.setAutoDefault(False)
+        actions.addWidget(self.close_button)
+        actions.addStretch(1)
         note = QLabel('Solo lectura. Las capturas se mantienen en memoria hasta guardarlas o copiarlas. '
                       'Las aplicaciones con contenido protegido pueden aparecer en negro.')
         note.setWordWrap(True)
@@ -57,14 +210,15 @@ class ScreenshotsDialog(QDialog):
         self.status = QLabel('Listo para capturar.')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.close_button = QPushButton('Volver al Dashboard')
-        self.close_button.setAutoDefault(False)
-        layout.addWidget(self.close_button)
+        layout.addStretch(1)
         self.capture_button.clicked.connect(self.capture)
         self.save_button.clicked.connect(self.save_png)
         self.copy_button.clicked.connect(self.copy_image)
         self.cancel_button.clicked.connect(self.cancel_capture)
         self.close_button.clicked.connect(self.reject)
+        self.full_button.clicked.connect(self.full_preview)
+        self.delete_button.clicked.connect(self.remove_recent)
+        self.folder_button.clicked.connect(self.choose_folder)
         self.controls()
 
     def controls(self):
@@ -73,6 +227,12 @@ class ScreenshotsDialog(QDialog):
         self.save_button.setEnabled(idle and not self.image.isNull())
         self.copy_button.setEnabled(idle and not self.image.isNull())
         self.cancel_button.setEnabled(not idle)
+        self.cancel_button.setVisible(not idle)
+        self.full_button.setEnabled(idle and not self.image.isNull())
+        self.delete_button.setEnabled(idle and self.selected_index >= 0)
+        self.folder_button.setEnabled(idle)
+        for button in self.thumb_buttons:
+            button.setEnabled(idle)
 
     def show_status(self, text, error=False):
         self.status.setText(text)
@@ -165,22 +325,103 @@ class ScreenshotsDialog(QDialog):
             self.show_status(str(exc), True)
             return
         self.data, self.image = data, image
-        self.details.setText(f'{width} × {height} píxeles · PNG · {len(data) / 1024:.0f} KiB')
+        thumb = QPixmap.fromImage(image).scaled(130, 74, Qt.AspectRatioMode.KeepAspectRatio,
+                                                    Qt.TransformationMode.SmoothTransformation)
+        self.recent.insert(0, (data, thumb, width, height, datetime.now()))
+        self.selected_index=0
+        self.recent = self.recent[:4]
+        while len(self.recent) > 1 and sum(len(x[0]) for x in self.recent) > MAX_PNG_BYTES:
+            self.recent.pop()
+        self.render_thumbnails()
+        self.set_details(self.recent[0])
         self.update_preview()
         self.controls()
         self.show_status('Captura obtenida. Puedes guardarla o copiarla.')
 
-    def update_preview(self):
-        if not self.image.isNull():
-            size = self.preview.contentsRect().size()
-            if size.width() > 0 and size.height() > 0:
-                self.preview.setPixmap(QPixmap.fromImage(self.image).scaled(
-                    size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    def render_thumbnails(self):
+        for button in self.thumb_buttons:
+            self.thumbs.removeWidget(button)
+            button.deleteLater()
+        self.thumb_buttons = []
+        for i, (_, thumb, width, height, captured) in enumerate(self.recent):
+            button = QToolButton()
+            button.setObjectName('captureThumb')
+            button.setIcon(QIcon(thumb))
+            button.setIconSize(QSize(130, 73))
+            button.setCheckable(True)
+            button.setChecked(i==self.selected_index)
+            button.setToolTip(f'Captura {i+1} · {width} × {height}')
+            button.clicked.connect(lambda checked=False, index=i: self.open_recent(index))
+            self.thumbs.insertWidget(i, button)
+            self.thumb_buttons.append(button)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if hasattr(self, 'preview'):
-            self.update_preview()
+    def open_recent(self, index):
+        if self.process is not None or not 0 <= index < len(self.recent):
+            return
+        data, _, width, height, captured = self.recent[index]
+        image = QImage.fromData(QByteArray(data))
+        if image.isNull():
+            return
+        self.data, self.image = data, image
+        self.selected_index=index
+        self.set_details(self.recent[index])
+        for i,button in enumerate(self.thumb_buttons): button.setChecked(i==index)
+        self.update_preview()
+        self.controls()
+        self.show_status('Captura de esta sesión seleccionada.')
+
+    def set_details(self,entry):
+        data,_,width,height,captured=entry
+        for key,value in zip(self.capture_fields,(f'{width} × {height}','PNG',f'{len(data)/1024:.0f} KiB',captured.strftime('%d/%m/%Y'),captured.strftime('%H:%M:%S'))):
+            self.capture_fields[key].setText(value)
+
+    def choose_folder(self):
+        path=QFileDialog.getExistingDirectory(self,'Carpeta de capturas',str(self.folder))
+        if path:
+            self.folder=path
+            self.settings.setValue('folder',path)
+            self.folder_label.setText(path)
+
+    def remove_recent(self):
+        if self.process is not None or not 0<=self.selected_index<len(self.recent):
+            return
+        if QMessageBox.question(self,'Eliminar de la galería','Se elimina solo esta captura de la sesión. Los PNG ya guardados no se borran.') != QMessageBox.StandardButton.Yes:
+            return
+        self.recent.pop(self.selected_index)
+        self.selected_index=-1
+        self.render_thumbnails()
+        if self.recent:
+            self.open_recent(0)
+        else:
+            self.data=b''
+            self.image=QImage()
+            self.preview.set_source(self.image)
+            for value in self.capture_fields.values(): value.setText('—')
+            self.controls()
+        self.show_status('Captura retirada de la galería.')
+
+    def full_preview(self):
+        if self.image.isNull():
+            return
+        viewer=QDialog(self)
+        viewer.setWindowTitle('RibbonTV | Vista ampliada')
+        viewer.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        box=QVBoxLayout(viewer)
+        label=QLabel()
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
+        screen=QApplication.primaryScreen()
+        area=screen.availableGeometry()
+        label.setPixmap(QPixmap.fromImage(self.image).scaled(area.width()-50,area.height()-95,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+        box.addWidget(label,1)
+        close=QPushButton('Cerrar vista ampliada · Esc')
+        close.clicked.connect(viewer.reject)
+        box.addWidget(close)
+        viewer.resize(area.width()-25,area.height()-25)
+        viewer.exec()
+
+    def update_preview(self):
+        self.preview.set_source(self.image)
 
     def save_png(self):
         if self.process is not None or not self.data:
@@ -189,6 +430,7 @@ class ScreenshotsDialog(QDialog):
         dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         dialog.setNameFilter('Imagen PNG (*.png)')
         dialog.setDefaultSuffix('png')
+        dialog.setDirectory(str(self.folder))
         dialog.selectFile('RibbonTV-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '.png')
         if not dialog.exec():
             return
@@ -204,6 +446,9 @@ class ScreenshotsDialog(QDialog):
         if not output.commit():
             self.show_status('No se pudo guardar: ' + output.errorString(), True)
             return
+        self.folder=str(Path(path).parent)
+        self.settings.setValue('folder',self.folder)
+        self.folder_label.setText(self.folder)
         self.show_status('Captura guardada: ' + path)
 
     def copy_image(self):

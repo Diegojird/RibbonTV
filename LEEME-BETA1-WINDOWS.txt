@@ -1,0 +1,11 @@
+RibbonTV v0.9.0-beta.1 - Obsidian Cinema | paquete de compilacion corregido
+
+1. Extraer el ZIP completo en Windows 11.
+2. Ejecutar Construir-RibbonTV.cmd con Python 3.11+ de 64 bits e Internet.
+3. El script instala dependencias y descarga Platform-Tools desde Google si no existe localmente.
+4. El resultado se genera en dist\RibbonTV\RibbonTV.exe, con dist\RibbonTV\platform-tools\adb.exe.
+5. Copiar TODA la carpeta dist\RibbonTV, incluido _internal y platform-tools.
+6. Verificar arranque, ADB, FastRemote, reconexion, metricas y otras funciones en Windows.
+
+Cambios respecto al paquete previo: solo identificador visible de version y script de empaquetado de ADB.
+No se ha compilado ni probado esta revision en Windows desde este entorno.

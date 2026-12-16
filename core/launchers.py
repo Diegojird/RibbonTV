@@ -1,8 +1,8 @@
 """Conservative launcher management for Android TV user 0, via ADB."""
 import re
-import subprocess
 from dataclasses import dataclass
 from core.optimizer import READ, parse_state
+from core.adb import run_shell
 
 GOOGLE = 'com.google.android.tvlauncher'
 PROJECTIVY = 'com.spocky.projengmenu'
@@ -29,18 +29,6 @@ def packages(text):
     return set(re.findall(r'^package:([\w.]+)\s*$', text, re.M))
 
 
-def run_shell(adb, serial, command):
-    try:
-        result = subprocess.run([adb, '-s', serial, 'shell', command], capture_output=True,
-                                encoding='utf-8', errors='replace', timeout=12,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError('ADB no respondió en 12 segundos; verifica la conexión.') from exc
-    if result.returncode or re.search(r'(?im)^\s*(Error:|Exception occurred|SecurityException|Failure\b|adb: error:)', result.stdout + '\n' + result.stderr):
-        raise RuntimeError((result.stderr or result.stdout or 'Error de ADB.').strip())
-    return result.stdout
-
-
 @dataclass(frozen=True)
 class Inventory:
     identity: str | None
@@ -49,6 +37,7 @@ class Inventory:
     installed: frozenset
     disabled: frozenset
     user: str
+    all_homes: tuple = ()
 
     @property
     def supported(self):
@@ -165,3 +154,23 @@ def switch(run, baseline, target):
         except Exception as recovery:
             raise RuntimeError(f'{exc}\nNo se pudo verificar la recuperación: {recovery}. Usa el comando de emergencia tras reconectar la misma TV.') from exc
         raise RuntimeError(f'{exc}\nSe recuperó el launcher original de Google y se verificó como inicio.') from exc
+
+ALL_HOME_QUERY = 'cmd package query-activities --brief --query-flags 512 --user 0 ' + HOME
+LAUNCHER_READ = INVENTORY_READ + ' && echo @@ALL_HOME@@ && ( ' + ALL_HOME_QUERY + ' || true )'
+
+def parse_launcher_inventory(text):
+    """Optional disabled HOME query; fall back to the confirmed enabled list."""
+    from dataclasses import replace
+    base, sep, extra = text.partition('@@ALL_HOME@@')
+    state = parse_inventory(base)
+    additional = components(extra) if sep and not re.search(r'(?im)^\s*(Error:|Exception|SecurityException|Failure)', extra) else ()
+    homes = tuple(dict.fromkeys((*state.homes, *additional)))
+    return replace(state, all_homes=homes)
+
+def discovered_launchers(state):
+    """Group actual HOME activities by installed package; never infer switch rights."""
+    active = state.current.split('/')[0] if state.current else None
+    candidates = {c.split('/')[0] for c in (*state.homes,*state.all_homes)}
+    if active in state.installed:
+        candidates.add(active)
+    return sorted((candidates & state.installed) - {GOOGLE, PROJECTIVY})

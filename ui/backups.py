@@ -1,9 +1,13 @@
 """Export/import configuration snapshots without blocking the GUI thread."""
 from pathlib import Path
 from datetime import datetime
-from PySide6.QtCore import QProcess, QTimer, QThread, Signal, Slot, QSaveFile, QIODevice
+from PySide6.QtCore import QProcess, QTimer, QThread, Signal, Slot, QSaveFile, QIODevice, Qt, QSettings, QStandardPaths
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-                               QPlainTextEdit, QFileDialog, QMessageBox)
+                               QPlainTextEdit, QFileDialog, QFrame, QWidget, QListWidget, QListWidgetItem, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView)
+from ui.chrome import QMessageBox
+from ui.cinema import panel
+from ui.obsidian import ResponsiveRow, icon
+from PySide6.QtGui import QColor
 from core.backups import snapshot, encode, decode, restore_animations, MAX_FILE
 from core.optimizer import KEYS
 from core.launchers import INVENTORY_READ, run_shell
@@ -28,39 +32,135 @@ class BackupsDialog(QDialog):
         super().__init__(parent)
         self.adb, self.serial = adb, serial
         self.current = self.saved = self.process = self.worker = None
+        self.settings = QSettings('RibbonTV','Backups')
+        self.folder = self.settings.value('folder',QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)) or str(Path.home())
+        self.backup_path=None
         self.setWindowTitle('RibbonTV | Respaldo y restauración')
         self.resize(850, 640)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(7)
         title = QLabel('Respaldo y restauración')
         title.setObjectName('remoteTitle')
         layout.addWidget(title)
         layout.addWidget(QLabel(f'Dispositivo: {serial} · Usuario Android 0'))
+        flows = ResponsiveRow(threshold=690)
+        create, create_layout = panel('Crear respaldo', 'backups')
+        create_layout.setContentsMargins(12,8,12,8)
+        create_layout.setSpacing(6)
+        description = QLabel('Exportar las animaciones e inventario a un archivo JSON local.')
+        description.setWordWrap(True)
+        create_layout.addWidget(description)
+        recover, recover_layout = panel('Restaurar respaldo', 'refresh')
+        recover_layout.setContentsMargins(12,8,12,8)
+        recover_layout.setSpacing(6)
+        description = QLabel('Abrir un JSON de esta misma TV y restaurar únicamente las animaciones.')
+        description.setWordWrap(True)
+        recover_layout.addWidget(description)
+        self.file_label = QLabel('Ningún archivo abierto')
+        self.file_label.setWordWrap(True)
+        self.file_label.setObjectName('muted')
+        detail = QWidget()
+        detail.setObjectName('transparentPanel')
+        detail_layout = QVBoxLayout(detail)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(8)
+        compare, compare_box=panel('Comparar configuración','sliders')
+        self.comparison_table=QTableWidget(7,3)
+        self.comparison_table.setHorizontalHeaderLabels(['Parámetro','Actual','Respaldo'])
+        self.comparison_table.verticalHeader().hide()
+        self.comparison_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.comparison_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.comparison_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.comparison_table.setObjectName('cinemaTable')
+        self.comparison_table.verticalHeader().setDefaultSectionSize(25)
+        self.comparison_table.setMinimumHeight(218)
+        for row,label in enumerate(('Fecha UTC','Ventana','Transición','Duración','Launcher','Apps instaladas','Apps desactivadas')):
+            self.comparison_table.setItem(row,0,QTableWidgetItem(label))
+        compare_box.addWidget(self.comparison_table)
+        history, history_box=panel('Respaldos locales','backups')
+        self.history_list=QListWidget()
+        self.history_list.setMinimumHeight(208)
+        self.history_list.setObjectName('backupHistory')
+        self.history_list.itemClicked.connect(self.history_selected)
+        history_box.addWidget(self.history_list)
+        comparison=ResponsiveRow(threshold=730)
+        comparison.add(history,2)
+        comparison.add(compare,3)
+        detail_layout.addWidget(comparison)
+        self.comparison_status = QLabel('Abre un respaldo para comparar sus datos con los actuales.')
+        self.comparison_status.setWordWrap(True)
+        self.comparison_status.setObjectName('muted')
+        compare_row = QHBoxLayout()
+        compare_row.addWidget(self.comparison_status, 1)
+        self.details_button = QPushButton('Ver información completa y diferencias')
+        self.details_button.setAutoDefault(False)
+        self.details_button.setCheckable(True)
+        compare_row.addWidget(self.details_button)
+        detail_layout.addLayout(compare_row)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
-        layout.addWidget(self.preview, 1)
-        row = QHBoxLayout()
+        self.preview.setMinimumHeight(165)
+        self.preview.hide()
+        self.details_button.toggled.connect(self.preview.setVisible)
+        self.details_button.toggled.connect(lambda shown: self.details_button.setText(
+            'Ocultar detalles' if shown else 'Ver información completa y diferencias'))
+        detail_layout.addWidget(self.preview, 1)
         self.read_button = QPushButton('Actualizar diagnóstico')
-        self.export_button = QPushButton('Exportar JSON')
+        self.export_button = QPushButton('Crear respaldo JSON')
         self.import_button = QPushButton('Abrir respaldo')
         self.restore_button = QPushButton('Restaurar animaciones')
         for button in (self.read_button, self.export_button, self.import_button, self.restore_button):
             button.setAutoDefault(False)
-            row.addWidget(button)
-        layout.addLayout(row)
+        self.read_button.setIcon(icon('refresh'))
+        self.export_button.setIcon(icon('backups'))
+        create_buttons = QHBoxLayout()
+        create_buttons.addWidget(self.read_button)
+        create_buttons.addWidget(self.export_button)
+        create_buttons.addStretch()
+        create_layout.addLayout(create_buttons)
+        recover_buttons = QHBoxLayout()
+        recover_buttons.addWidget(self.import_button)
+        recover_buttons.addWidget(self.restore_button)
+        recover_buttons.addStretch()
+        recover_layout.addLayout(recover_buttons)
+        self.restore_button.setObjectName('optimizerRestore')
+        recover_layout.addWidget(self.file_label)
+        flows.add(create, 1)
+        flows.add(recover, 1)
+        layout.addWidget(flows)
+        folder, folder_box=panel()
+        folder_box.setContentsMargins(12,5,12,5)
+        folder_row=QHBoxLayout()
+        folder_row.addWidget(QLabel('Carpeta de destino'))
+        self.folder_label=QLabel(str(self.folder))
+        self.folder_label.setWordWrap(True)
+        self.folder_label.setObjectName('muted')
+        folder_row.addWidget(self.folder_label,1)
+        self.folder_button=QPushButton('Elegir carpeta')
+        self.folder_button.clicked.connect(self.choose_folder)
+        folder_row.addWidget(self.folder_button)
+        folder_box.addLayout(folder_row)
+        layout.addWidget(folder)
+        layout.addWidget(detail, 1)
         note = QLabel('Guarda las tres animaciones y un inventario de paquetes y launcher. Solo se restauran las animaciones; '
                       'no se instalan, eliminan ni desactivan aplicaciones. No es una copia completa de Android. '
                       'El archivo contiene una identidad derivada y nombres de aplicaciones; no lo publiques.')
         note.setWordWrap(True)
         note.setObjectName('muted')
-        layout.addWidget(note)
+        safety, safety_box = panel('Alcance y privacidad del respaldo', 'shield', radius=14)
+        safety_box.setContentsMargins(12,7,12,7)
+        safety_box.setSpacing(5)
+        safety_box.addWidget(note)
+        layout.addWidget(safety)
         self.status = QLabel('Listo.')
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        footer = QHBoxLayout()
+        footer.addWidget(self.status, 1)
         self.close_button = QPushButton('Volver al Dashboard')
         self.close_button.setAutoDefault(False)
-        layout.addWidget(self.close_button)
+        footer.addWidget(self.close_button)
+        layout.addLayout(footer)
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.timeout_read)
@@ -69,12 +169,15 @@ class BackupsDialog(QDialog):
         self.import_button.clicked.connect(self.import_file)
         self.restore_button.clicked.connect(self.restore)
         self.close_button.clicked.connect(self.reject)
+        self.load_history()
         self.controls()
         QTimer.singleShot(0, self.refresh)
 
     def controls(self):
         idle = self.process is None and self.worker is None
         self.read_button.setEnabled(idle)
+        self.folder_button.setEnabled(idle)
+        self.history_list.setEnabled(idle)
         self.export_button.setEnabled(idle and self.current is not None)
         self.import_button.setEnabled(idle)
         self.restore_button.setEnabled(idle and self.current is not None and self.saved is not None and self.current['identity'] == self.saved['identity'])
@@ -85,7 +188,39 @@ class BackupsDialog(QDialog):
         self.status.setText(msg)
         self.status.setStyleSheet('color: #f87171;' if error else 'color: #4ade80;')
 
+    def comparison_values(self,data):
+        if not data:
+            return ['—']*7
+        inv=data['inventory']
+        home=inv['home'] or 'No determinado'
+        pkg=home.split('/')[0]
+        name={'com.spocky.projengmenu':'Projectivy','com.google.android.tvlauncher':'Android TV (Google)'}.get(pkg,pkg)
+        return [data['created_utc'].replace('T',' ')[:19],
+                *[data['animations'][k] for k in KEYS],
+                name,str(len(inv['installed'])),str(len(inv['disabled']))]
+
     def render(self):
+        current=self.comparison_values(self.current)
+        saved=self.comparison_values(self.saved)
+        same_identity=bool(self.current and self.saved and self.current['identity']==self.saved['identity'])
+        for i,(a,b) in enumerate(zip(current,saved)):
+            self.comparison_table.setItem(i,1,QTableWidgetItem(a))
+            item=QTableWidgetItem(b)
+            if same_identity and i>0:
+                if i in (1,2,3):
+                    from decimal import Decimal
+                    equal = a==b or (a!='null' and b!='null' and Decimal(a)==Decimal(b))
+                elif i==4:
+                    equal=self.current['inventory']['home']==self.saved['inventory']['home']
+                elif i==5:
+                    equal=set(self.current['inventory']['installed'])==set(self.saved['inventory']['installed'])
+                else:
+                    equal=set(self.current['inventory']['disabled'])==set(self.saved['inventory']['disabled'])
+                item.setForeground(QColor('#8ce0ab' if equal else '#f4bf86'))
+                item.setToolTip('Coincide' if equal else 'Diferente · consulta detalles técnicos')
+            self.comparison_table.setItem(i,2,item)
+        self.comparison_status.setText('Abre un respaldo para comparar sus datos con los actuales.')
+        self.comparison_status.setStyleSheet('')
         lines = []
         for label, data in (('ESTADO ACTUAL', self.current), ('ARCHIVO IMPORTADO', self.saved)):
             lines.append(label)
@@ -100,7 +235,11 @@ class BackupsDialog(QDialog):
         if self.current and self.saved:
             if self.current['identity'] != self.saved['identity']:
                 lines.append('El archivo corresponde a otra identidad. Restauración bloqueada.')
+                self.comparison_status.setText('El archivo corresponde a otra identidad. Restauración bloqueada.')
+                self.comparison_status.setStyleSheet('color: #f4acb1;')
             else:
+                self.comparison_status.setText('Identidad verificada · Solo se pueden restaurar las animaciones. Consulta las diferencias si lo necesitas.')
+                self.comparison_status.setStyleSheet('color: #bceacb;')
                 old, new = self.saved['inventory'], self.current['inventory']
                 for label, items in (('Paquetes nuevos desde el respaldo', set(new['installed']) - set(old['installed'])),
                                      ('Paquetes ausentes', set(old['installed']) - set(new['installed'])),
@@ -170,10 +309,40 @@ class BackupsDialog(QDialog):
         except Exception as exc:
             self.show_status(str(exc), True)
 
+    def choose_folder(self):
+        path=QFileDialog.getExistingDirectory(self,'Carpeta de respaldos',str(self.folder))
+        if path:
+            self.folder=path
+            self.settings.setValue('folder',path)
+            self.folder_label.setText(path)
+            self.load_history()
+
+    def load_history(self):
+        self.history_list.clear()
+        try:
+            files=sorted((p for p in Path(self.folder).glob('RibbonTV*.json') if p.is_file()),
+                         key=lambda p:p.stat().st_mtime,reverse=True)[:100]
+            for path in files:
+                st=path.stat()
+                item=QListWidgetItem(f'{path.name}\n{datetime.fromtimestamp(st.st_mtime):%d/%m/%Y %H:%M} · {st.st_size/1024:.1f} KiB')
+                item.setData(Qt.ItemDataRole.UserRole,str(path))
+                self.history_list.addItem(item)
+        except OSError:
+            pass
+        if not self.history_list.count():
+            item=QListWidgetItem('Sin respaldos en esta carpeta')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.history_list.addItem(item)
+
+    def history_selected(self,item):
+        path=item.data(Qt.ItemDataRole.UserRole)
+        if path and self.process is None and self.worker is None:
+            self.load_file(path)
+
     def export_file(self):
         if self.current is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, 'Exportar respaldo', 'RibbonTV-respaldo-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '.json', 'JSON (*.json)')
+        path, _ = QFileDialog.getSaveFileName(self, 'Exportar respaldo', str(Path(self.folder)/('RibbonTV-respaldo-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '.json')), 'JSON (*.json)')
         if not path:
             return
         try:
@@ -188,20 +357,31 @@ class BackupsDialog(QDialog):
                 raise OSError('Escritura incompleta.')
             if not f.commit():
                 raise OSError(f.errorString())
+            self.folder=str(Path(path).parent)
+            self.settings.setValue('folder',self.folder)
+            self.folder_label.setText(self.folder)
+            self.load_history()
             self.show_status('Respaldo guardado: ' + path)
         except Exception as exc:
             self.show_status(str(exc), True)
 
     def import_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Abrir respaldo', '', 'JSON (*.json)')
+        path, _ = QFileDialog.getOpenFileName(self, 'Abrir respaldo', str(self.folder), 'JSON (*.json)')
         if not path:
             return
+        self.load_file(path)
+
+    def load_file(self,path):
         self.saved = None
         try:
             with Path(path).open('rb') as f:
                 self.saved = decode(f.read(MAX_FILE + 1))
+            self.backup_path=path
+            self.file_label.setText('Archivo: ' + Path(path).name)
             self.show_status('Archivo cargado. No se modificó nada.')
         except Exception as exc:
+            self.backup_path=None
+            self.file_label.setText('Ningún archivo válido abierto')
             self.show_status('Archivo rechazado: ' + str(exc), True)
         self.render()
 

@@ -22,3 +22,20 @@ def endpoint(text: str) -> str:
 def authorized_devices(output: str) -> list[str]:
     return [parts[0] for line in output.splitlines()
             if len(parts := line.split()) >= 2 and parts[1] == 'device']
+
+
+
+def advertised_adb_endpoints(output: str) -> list[str]:
+    """Parse locally advertised connect services, excluding pairing-only ports."""
+    found = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) != 3 or parts[1].rstrip('.') not in ('_adb._tcp', '_adb-tls-connect._tcp'):
+            continue
+        try:
+            target = endpoint(parts[2])
+        except ValueError:
+            continue
+        if target not in found:
+            found.append(target)
+    return found

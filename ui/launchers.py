@@ -1,9 +1,13 @@
 """Launcher inventory and guided Google/Projectivy switch."""
 from PySide6.QtCore import QThread, Signal, QTimer, Qt, QProcess, Slot
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-                              QPlainTextEdit, QMessageBox)
+                              QPlainTextEdit, QApplication, QFrame, QSizePolicy, QWidget)
+from ui.chrome import QMessageBox
+from ui.cinema import panel
+from PySide6.QtGui import QPixmap
+from ui.obsidian import ASSETS, picture, glyph, ResponsiveRow, icon
 from core.launchers import (GOOGLE, PROJECTIVY, ORIGINAL, ALTERNATIVE, canonical,
-                            inspect, switch, run_shell, INVENTORY_READ, parse_inventory)
+                            inspect, switch, run_shell, LAUNCHER_READ, parse_launcher_inventory, discovered_launchers)
 
 
 class LauncherWorker(QThread):
@@ -27,6 +31,22 @@ class LauncherWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class LauncherArt(QLabel):
+    def __init__(self, filename):
+        super().__init__()
+        self.source=QPixmap(str(ASSETS/filename))
+        self.setObjectName('launcherPhoto')
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumHeight(145)
+        self.setMaximumHeight(235)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if not self.source.isNull():
+            self.setPixmap(self.source.scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio,
+                                             Qt.TransformationMode.SmoothTransformation))
+
+
 class LaunchersDialog(QDialog):
     def __init__(self, adb, serial, parent=None):
         super().__init__(parent)
@@ -40,43 +60,122 @@ class LaunchersDialog(QDialog):
         self.setWindowTitle('RibbonTV | Administrador de launchers')
         self.resize(820, 610)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(8)
         title = QLabel('Administrador de launchers')
         title.setObjectName('remoteTitle')
         layout.addWidget(title)
         layout.addWidget(QLabel(f'Dispositivo: {serial} · Usuario Android 0'))
-        self.home = QLabel('Inicio predeterminado: —')
+        current, current_layout = panel('Inicio predeterminado', 'home', radius=15)
+        self.home = QLabel('—')
         self.home.setWordWrap(True)
-        layout.addWidget(self.home)
+        self.home.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.home.setObjectName('cinemaValue')
+        current_layout.addWidget(self.home)
+        layout.addWidget(current)
+        choices = ResponsiveRow(threshold=670)
+        self.launcher_cards = []
+        self.launcher_states = []
+        self.launcher_actions = []
+        for name, graphic in (('Projectivy','launchers'), ('Android TV (Google)','home')):
+            card, card_layout = panel(radius=20)
+            splash=LauncherArt('obsidian-tv.png' if name=='Projectivy' else 'launcher-night.png')
+            card_layout.addWidget(splash,1)
+            art_note=QLabel('Vista ilustrativa')
+            art_note.setObjectName('muted')
+            art_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            card_layout.addWidget(art_note)
+            name_row=QHBoxLayout()
+            name_row.addWidget(glyph(graphic,25))
+            heading=QLabel(name)
+            heading.setObjectName('cinemaHeading')
+            heading.setWordWrap(True)
+            name_row.addWidget(heading,1)
+            state_label=QLabel('Sin verificar')
+            state_label.setObjectName('cinemaLauncherState')
+            state_label.setWordWrap(True)
+            name_row.addWidget(state_label)
+            card_layout.addLayout(name_row)
+            action_row = QHBoxLayout()
+            card_layout.addLayout(action_row)
+            self.launcher_actions.append(action_row)
+            self.launcher_cards.append(card)
+            self.launcher_states.append(state_label)
+            choices.add(card, 1)
+        layout.addWidget(choices)
+        self.extra_cards=QVBoxLayout()
+        layout.addLayout(self.extra_cards)
+        details, details_layout = panel('Inventario HOME', 'launchers')
         self.inventory = QPlainTextEdit()
         self.inventory.setReadOnly(True)
         self.inventory.setPlaceholderText('Consultando interfaces HOME…')
-        layout.addWidget(self.inventory, 1)
+        self.inventory.setMinimumHeight(93)
+        self.inventory.setMaximumHeight(115)
+        self.inventory.setObjectName('readableInventory')
+        self.inventory.hide()
+        details_layout.addWidget(self.inventory, 1)
+        self.inventory_toggle=QPushButton('Mostrar detalles ▾')
+        self.inventory_toggle.setCheckable(True)
+        self.inventory_toggle.toggled.connect(self.inventory.setVisible)
+        self.inventory_toggle.toggled.connect(lambda on:self.inventory_toggle.setText('Ocultar detalles ▴' if on else 'Mostrar detalles ▾'))
+        details_layout.itemAt(0).layout().addWidget(self.inventory_toggle)
+        layout.addWidget(details)
         row = QHBoxLayout()
         self.projectivy = QPushButton('Usar Projectivy')
         self.original = QPushButton('Restaurar inicio Google')
         self.refresh_button = QPushButton('Actualizar inventario')
         for button in (self.projectivy, self.original, self.refresh_button):
             button.setAutoDefault(False)
-            row.addWidget(button)
-        layout.addLayout(row)
+        self.launcher_actions[0].addWidget(self.projectivy)
+        self.launcher_actions[1].addWidget(self.original)
+        self.refresh_button.setIcon(icon('refresh'))
+        details_layout.itemAt(0).layout().addWidget(self.refresh_button)
         note = QLabel('Solo se permite cambiar entre Google Android TV y Projectivy. No se desinstalan paquetes. '
                       'Si Google conserva la prioridad, se desactiva solo su launcher tras verificar Projectivy. '
                       'Una desconexión de ADB puede impedir recuperar automáticamente el inicio.')
         note.setWordWrap(True)
         note.setObjectName('muted')
-        layout.addWidget(note)
-        recovery = QLabel('Emergencia en la misma TV (ADB):\nadb shell pm enable --user 0 com.google.android.tvlauncher')
-        recovery.setWordWrap(True)
-        recovery.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(recovery)
+        safety, safety_layout = panel('Seguridad del cambio', 'shield', radius=14)
+        safety_layout.addWidget(note)
+        recovery_header = QLabel('Emergencia en la misma TV (ADB)')
+        recovery_header.setObjectName('cardTitle')
+        safety_layout.addWidget(recovery_header)
+        recovery = QFrame()
+        recovery.setObjectName('infoRow')
+        recovery_row = QHBoxLayout(recovery)
+        recovery_row.setContentsMargins(10, 6, 10, 6)
+        self.recovery_command = 'adb shell pm enable --user 0 com.google.android.tvlauncher'
+        recovery_text = QLabel(self.recovery_command)
+        recovery_text.setWordWrap(True)
+        recovery_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        recovery_row.addWidget(recovery_text, 1)
+        copy = QPushButton('Copiar')
+        copy.setAutoDefault(False)
+        def copy_recovery():
+            QApplication.clipboard().setText(self.recovery_command)
+            copy.setText('Copiado')
+            copy_timer.start(1400)
+        copy_timer = QTimer(copy)
+        copy_timer.setSingleShot(True)
+        copy_timer.timeout.connect(lambda: copy.setText('Copiar'))
+        copy.clicked.connect(copy_recovery)
+        recovery_row.addWidget(copy)
+        safety_layout.addWidget(recovery)
+        safety_toggle=QPushButton('Seguridad y recuperación ▾')
+        safety_toggle.setCheckable(True)
+        safety_toggle.toggled.connect(safety.setVisible)
+        safety_toggle.toggled.connect(lambda on:safety_toggle.setText('Seguridad y recuperación ▴' if on else 'Seguridad y recuperación ▾'))
+        safety.hide()
+        layout.addWidget(safety_toggle)
+        layout.addWidget(safety)
         self.status = QLabel('Leyendo configuración…')
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        footer = QHBoxLayout()
+        footer.addWidget(self.status, 1)
         self.close_button = QPushButton('Volver al Dashboard')
         self.close_button.setAutoDefault(False)
-        layout.addWidget(self.close_button)
+        footer.addWidget(self.close_button)
+        layout.addLayout(footer)
         self.close_button.clicked.connect(self.reject)
         self.refresh_button.clicked.connect(lambda: self.start())
         self.projectivy.clicked.connect(lambda: self.request(ALTERNATIVE))
@@ -114,6 +213,13 @@ class LaunchersDialog(QDialog):
         self.status.setStyleSheet('color: #94a3b8;')
         if target is None:
             self.state = None
+            self.clear_extra()
+            for card in self.launcher_cards:
+                card.setProperty('activeLauncher',False)
+                card.update()
+            for label in self.launcher_states:
+                label.setText('Consultando…')
+                label.setStyleSheet('')
             try:
                 process = QProcess(self)
                 self.read_process = process
@@ -121,7 +227,7 @@ class LaunchersDialog(QDialog):
                 process.errorOccurred.connect(self.read_error)
                 self.controls()
                 self.read_timer.start(15000)
-                process.start(self.adb, ['-s', self.serial, 'shell', INVENTORY_READ])
+                process.start(self.adb, ['-s', self.serial, 'shell', LAUNCHER_READ])
             except Exception as exc:
                 self.end_read(kill=True)
                 self.failure(str(exc))
@@ -174,7 +280,7 @@ class LaunchersDialog(QDialog):
             err = bytes(process.readAllStandardError()).decode(errors='replace').strip()
             if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
                 raise RuntimeError(err or 'ADB devolvió un error al consultar los launchers.')
-            self.display(parse_inventory(out), 'Inventario actualizado. No se modificó nada.')
+            self.display(parse_launcher_inventory(out), 'Inventario actualizado. No se modificó nada.')
         except Exception as exc:
             self.failure(str(exc))
         finally:
@@ -183,19 +289,54 @@ class LaunchersDialog(QDialog):
 
     def display(self, state, message):
         self.state = state
-        self.home.setText('Inicio predeterminado: ' + (state.current or 'No determinado'))
+        active_pkg=state.current.split('/')[0] if state.current else None
+        self.home.setText({PROJECTIVY:'Projectivy',GOOGLE:'Android TV (Google)'}.get(active_pkg,active_pkg or 'No determinado'))
+        self.home.setToolTip(state.current or 'No determinado')
+        self.projectivy.setText('En uso' if active_pkg==PROJECTIVY else 'Usar Projectivy')
+        self.original.setText('En uso' if active_pkg==GOOGLE else 'Restaurar inicio Google')
+        for card,label,package,target in zip(self.launcher_cards,self.launcher_states,(PROJECTIVY,GOOGLE),(ALTERNATIVE,ORIGINAL)):
+            active = active_pkg == package
+            card.setProperty('activeLauncher',active)
+            card.update()
+            installed = package in state.installed
+            text = 'Actual · activo' if active else ('No instalado' if not installed else 'Desactivado' if package in state.disabled else 'Disponible')
+            label.setText(text)
+            label.setStyleSheet('color: #b6edc7;' if active else 'color: #d8c5d2;')
+        self.clear_extra()
+        for package in discovered_launchers(state):
+            card,box=panel(package,'launchers',radius=14)
+            card.setProperty('activeLauncher',package==active_pkg)
+            status=QLabel(('Actual · activo' if package==active_pkg else 'Desactivado' if package in state.disabled else 'Disponible')+' · Solo lectura')
+            status.setWordWrap(True)
+            box.addWidget(status)
+            self.extra_cards.addWidget(card)
         lines = []
         for pkg, label in ((GOOGLE, 'Google Android TV'), (PROJECTIVY, 'Projectivy')):
             status = ('No instalado' if pkg not in state.installed else 'Desactivado' if pkg in state.disabled else 'Activado')
             lines.append(f'{label}: {status}')
-        lines.extend(['', 'Actividades HOME habilitadas:', *state.homes])
+        lines.extend(['', 'Actividades HOME habilitadas:', *('• ' + home for home in state.homes),
+                      '', 'Otras actividades HOME detectadas:', *('• '+home for home in state.all_homes if home not in state.homes)])
         self.inventory.setPlainText('\n'.join(lines))
         self.status.setText(message if state.supported else message + ' Identidad, usuario o launcher no compatible: solo lectura.')
         self.status.setStyleSheet('color: #4ade80;' if state.supported else 'color: #fbbf24;')
 
+    def clear_extra(self):
+        while self.extra_cards.count():
+            w=self.extra_cards.takeAt(0).widget()
+            if w:
+                w.hide()
+                w.deleteLater()
+
     def failure(self, message):
         self.state = None
-        self.home.setText('Inicio predeterminado: sin verificar')
+        self.clear_extra()
+        for card in self.launcher_cards:
+            card.setProperty('activeLauncher',False)
+            card.update()
+        self.home.setText('Sin verificar')
+        for label in self.launcher_states:
+            label.setText('Sin verificar')
+            label.setStyleSheet('')
         self.inventory.clear()
         self.status.setText(message + '\nActualiza el inventario antes de otro cambio.')
         self.status.setStyleSheet('color: #f87171;')

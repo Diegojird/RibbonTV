@@ -1,11 +1,32 @@
 """Read, preview, back up, apply and verify animation changes asynchronously."""
 import traceback
 
-from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtCore import QProcess, QTimer, Qt, QSize, QThread, Signal
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-                               QPushButton, QComboBox, QMessageBox, QInputDialog)
+                               QPushButton, QComboBox,
+                               QFrame, QGridLayout, QProgressBar)
+from ui.chrome import QMessageBox, QInputDialog
+from ui.cinema import AnimationDial, panel
+from ui.obsidian import ASSETS, ResponsiveRow, icon, glyph
 from core.optimizer import (KEYS, PROFILES, READ, parse_state, matches,
                             write_command, load_backup, save_backup, clear_backup)
+
+
+from core.maintenance import maintain
+from core.adb import run_shell
+
+class MaintenanceWorker(QThread):
+    outcome = Signal(str, bool)
+    def __init__(self, adb, serial, identity, action, parent):
+        super().__init__(parent)
+        self.adb, self.serial, self.identity, self.action = adb, serial, identity, action
+    def run(self):
+        try:
+            self.outcome.emit(maintain(lambda cmd: run_shell(self.adb,self.serial,cmd),
+                                      self.identity,self.action), False)
+        except Exception as exc:
+            self.outcome.emit(str(exc), True)
 
 
 class OptimizerDialog(QDialog):
@@ -15,60 +36,127 @@ class OptimizerDialog(QDialog):
         self.state = None
         self.backup = None
         self.operation = None
+        self.maintenance_worker = None
         self.intent = None
         self.target = None
         self.expected_identity = None
         self.confirmed_identity = None
+        self.setProperty('optimizerSurface', True)
+        families = QFontDatabase().families()
+        font = next((name for name in ('Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'DejaVu Sans')
+                     if name in families), self.font().family())
+        if font in families:
+            self.setStyleSheet('QDialog[optimizerSurface="true"], QDialog[optimizerSurface="true"] QWidget { font-family: "' + font + '"; }')
         self.setWindowTitle('RibbonTV | Optimizador')
-        self.resize(720, 510)
+        self.resize(960, 730)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(17, 8, 17, 10)
+        layout.setSpacing(8)
         title = QLabel('Optimizador del sistema')
         title.setObjectName('remoteTitle')
         layout.addWidget(title)
         device = QLabel(f'Dispositivo: {serial} · Usuario Android 0')
         device.setObjectName('muted')
         layout.addWidget(device)
-        self.memory = QLabel('Memoria: —')
-        self.memory.setWordWrap(True)
-        layout.addWidget(self.memory)
-        self.current = QLabel('Animaciones actuales: —')
-        self.current.setWordWrap(True)
-        layout.addWidget(self.current)
-        self.recovery = QLabel('Respaldo: —')
-        self.recovery.setWordWrap(True)
-        layout.addWidget(self.recovery)
-        self.identity_label = QLabel('Identificación: —')
-        self.identity_label.setWordWrap(True)
-        layout.addWidget(self.identity_label)
+
+        visuals, visual_layout = panel('Animaciones del sistema', 'optimizer')
+        visual_layout.setContentsMargins(13, 9, 13, 9)
+        visual_layout.setSpacing(5)
+        row_dials = QHBoxLayout()
+        row_dials.setContentsMargins(0, 0, 0, 0)
+        row_dials.setSpacing(5)
+        self.dials = []
+        for label, graphic, color in (('Ventana','window','#d48a9f'),('Transición','transition','#bf8ac4'),('Duración','clock','#ec9d89')):
+            dial = AnimationDial(label, graphic, color)
+            self.dials.append(dial)
+            row_dials.addWidget(dial, 1)
+        visual_layout.addLayout(row_dials)
+        layout.addWidget(visuals)
+
+        profiles, profile_layout = panel('Perfil de animación', 'sliders')
+        profile_layout.setContentsMargins(13, 9, 13, 9)
+        profile_layout.setSpacing(7)
         self.profile = QComboBox()
+        self.profile.setObjectName('optimizerProfile')
+        arrow = (ASSETS / 'icons' / 'chevron-down.svg').as_posix()
+        self.profile.setStyleSheet(f'QComboBox#optimizerProfile::down-arrow {{ image: url("{arrow}"); width: 16px; height: 16px; }}')
         self.profile.addItems(list(PROFILES))
         self.profile.setCurrentIndex(1)
-        layout.addWidget(self.profile)
-        row = QHBoxLayout()
-        self.apply_button = QPushButton('Aplicar perfil')
-        self.restore_button = QPushButton('Restaurar valores previos')
-        self.read_button = QPushButton('Actualizar diagnóstico')
-        for button in (self.apply_button, self.restore_button, self.read_button):
+        profile_layout.addWidget(self.profile)
+        note = QLabel('Cambia las tres escalas de animación. No aumenta FPS ni garantiza liberar RAM.')
+        note.setWordWrap(True)
+        note.setObjectName('muted')
+        profile_layout.addWidget(note)
+        self.apply_button = self.action('Aplicar perfil', 'enable')
+        self.restore_button = self.action('Restaurar valores previos', 'warning', 'optimizerRestore')
+        self.restore_button.setToolTip('Restaura exactamente los valores guardados antes del primer cambio. Se verifican la identidad y el resultado.')
+        profile_layout.addWidget(self.apply_button)
+        profile_layout.addWidget(self.restore_button)
+        profile_layout.addStretch(1)
+
+        diagnostics, diagnostic_layout = panel('Diagnóstico y respaldo', 'backups')
+        diagnostic_layout.setContentsMargins(13, 9, 13, 9)
+        diagnostic_layout.setSpacing(6)
+        meters = QGridLayout()
+        meters.setHorizontalSpacing(9)
+        meters.setVerticalSpacing(7)
+        meters.setColumnStretch(1, 1)
+        self.memory, self.ram_bar = self.make_metric(meters, 0, 'RAM disponible', 'optimizerRam')
+        self.swap, self.swap_bar = self.make_metric(meters, 1, 'Swap libre', 'optimizerSwap')
+        diagnostic_layout.addLayout(meters)
+        self.recovery, self.recovery_values = self.info_row(diagnostic_layout, 'backups', 'Respaldo local')
+        self.identity_label, self.identity_detail = self.info_row(diagnostic_layout, 'identity', 'Identificación')
+        self.read_button = self.action('Actualizar diagnóstico', 'refresh')
+        diagnostic_layout.addWidget(self.read_button)
+        self.detail_row = ResponsiveRow(threshold=720)
+        self.detail_row.add(profiles, 1)
+        self.detail_row.add(diagnostics, 1)
+        layout.addWidget(self.detail_row)
+
+        maintenance, maintenance_layout = panel('Mantenimiento','sliders')
+        maintenance_layout.setContentsMargins(13,8,13,8)
+        maintenance_layout.setSpacing(7)
+        self.maintenance_buttons = []
+        maintenance_cards = QHBoxLayout()
+        maintenance_cards.setSpacing(8)
+        for text, graphic, label, action in (
+            ('Limpiar caché','broom','Ejecutar','cache'),
+            ('Almacenamiento','disk','Gestionar','storage'),
+            ('Optimización','optimizer','Ver perfil','profile')):
+            frame = QFrame()
+            frame.setObjectName('optimizerMaintenanceRow')
+            box = QVBoxLayout(frame)
+            box.setContentsMargins(9,6,9,6)
+            box.setSpacing(5)
+            row = QHBoxLayout()
+            row.addWidget(glyph(graphic, 21))
+            name=QLabel(text)
+            name.setWordWrap(True)
+            row.addWidget(name,1)
+            button=QPushButton(label)
             button.setAutoDefault(False)
-            row.addWidget(button)
-        layout.addLayout(row)
-        note = QLabel('Cambia solamente las tres escalas de animación de Android. '
-                      'No libera RAM de forma garantizada ni aumenta FPS. '
-                      'No se detienen ni se desactivan servicios. El respaldo original se conserva '
-                      'en este Windows hasta que se restaure y verifique.')
+            button.clicked.connect(lambda checked=False,a=action:self.maintenance(a))
+            box.addLayout(row)
+            box.addWidget(button)
+            self.maintenance_buttons.append(button)
+            maintenance_cards.addWidget(frame, 1)
+        maintenance_layout.addLayout(maintenance_cards)
+        layout.addWidget(maintenance)
+
+        note = QLabel('No se detienen ni se desactivan servicios. El respaldo original se conserva en este Windows hasta restaurarlo y verificarlo.')
         note.setWordWrap(True)
         note.setObjectName('muted')
         layout.addWidget(note)
+        footer = QHBoxLayout()
         self.status = QLabel('Leyendo configuración…')
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        layout.addStretch()
+        footer.addWidget(self.status, 1)
         self.close_button = QPushButton('Volver al Dashboard')
         self.close_button.setAutoDefault(False)
         self.close_button.clicked.connect(self.reject)
-        layout.addWidget(self.close_button)
+        footer.addWidget(self.close_button)
+        layout.addLayout(footer)
+        layout.addStretch(1)
         self.process = None
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -79,14 +167,116 @@ class OptimizerDialog(QDialog):
         self.controls()
         QTimer.singleShot(0, self.refresh)
 
+    def action(self, text, graphic, name='optimizerAction'):
+        button = QPushButton(icon(graphic), text)
+        button.setIconSize(QSize(19, 19))
+        button.setObjectName(name)
+        button.setAutoDefault(False)
+        return button
+
+    def make_metric(self, layout, row, name, bar_name):
+        label = QLabel(name)
+        label.setObjectName('optimizerField')
+        bar = QProgressBar()
+        bar.setObjectName(bar_name)
+        bar.setRange(0, 1000)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setMinimumWidth(45)
+        bar.setAccessibleName(name)
+        value = QLabel('—')
+        value.setObjectName('optimizerMetricValue')
+        value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        value.setMinimumWidth(118)
+        layout.addWidget(label, row, 0)
+        layout.addWidget(bar, row, 1)
+        layout.addWidget(value, row, 2)
+        return value, bar
+
+    def info_row(self, layout, graphic, name):
+        frame = QFrame()
+        frame.setObjectName('optimizerInfoRow')
+        content = QVBoxLayout(frame)
+        content.setContentsMargins(8, 3, 8, 3)
+        content.setSpacing(2)
+        row = QHBoxLayout()
+        row.addWidget(glyph(graphic, 19))
+        row.addWidget(QLabel(name), 1)
+        badge = QLabel('—')
+        badge.setObjectName('optimizerBadge')
+        row.addWidget(badge)
+        content.addLayout(row)
+        detail = QLabel('')
+        detail.setObjectName('optimizerDetail')
+        detail.setWordWrap(True)
+        detail.hide()
+        content.addWidget(detail)
+        layout.addWidget(frame)
+        return badge, detail
+
+    def set_info(self, badge, detail, label, text='', color='#d6bace'):
+        badge.setText(label)
+        badge.setStyleSheet(f'background: rgba(43,31,46,168); border: 1px solid {color}; border-radius: 9px; padding: 2px 7px; font-size: 12px; color: {color};')
+        detail.setText(text)
+        detail.setVisible(bool(text))
+        badge.setToolTip(text or label)
+
+    def set_metric(self, value, bar, available, total, decimals):
+        if available is None or total is None:
+            value.setText('—')
+            bar.setValue(0)
+            bar.setToolTip('Sin lectura')
+            return
+        value.setText(f'{available/1024:.{decimals}f} / {total/1024:.{decimals}f} MiB')
+        bar.setValue(round(1000 * min(1, max(0, available/total))) if total > 0 else 0)
+        bar.setToolTip(f'{bar.value()/10:g}% disponible' if total > 0 else 'Sin espacio de intercambio configurado' if bar is self.swap_bar else 'Capacidad no disponible')
+
+    def clear_visuals(self):
+        for dial in self.dials:
+            dial.set_value(None)
+        self.set_metric(self.memory, self.ram_bar, None, None, 0)
+        self.set_metric(self.swap, self.swap_bar, None, None, 1)
+        self.set_info(self.recovery, self.recovery_values, '—')
+        self.set_info(self.identity_label, self.identity_detail, '—')
+
     def controls(self):
-        idle = self.operation is None
+        idle = self.operation is None and self.maintenance_worker is None
+        for button in self.maintenance_buttons:
+            button.setEnabled(idle and bool(self.state and self.state[0] and self.state[3] == 'android_id'))
         self.apply_button.setEnabled(idle and self.state is not None and self.state[0] is not None)
         self.restore_button.setEnabled(idle and self.state is not None and self.state[0] is not None and self.backup is not None)
         self.read_button.setEnabled(idle)
         self.profile.setEnabled(idle)
         self.close_button.setEnabled(idle or self.operation == "read")
         self.close_button.setText("Cancelar lectura y volver" if self.operation == "read" else "Volver al Dashboard")
+
+    def maintenance(self, action):
+        if self.operation is not None or self.maintenance_worker is not None or not self.state or not self.state[0] or self.state[3] != 'android_id':
+            return
+        if action == 'profile':
+            self.profile.setFocus()
+            self.profile.showPopup()
+            return
+        title = 'Limpiar caché' if action == 'cache' else 'Gestionar almacenamiento'
+        note = ('Android intentará liberar hasta 512 MiB adicionales de caché elegible. No se borran cuentas, datos de aplicaciones ni paquetes. Puede que no se libere espacio.' if action == 'cache' else
+                'Se abrirán los ajustes de almacenamiento de la TV. Podrás revisar las aplicaciones. RibbonTV no eliminará archivos.')
+        if QMessageBox.question(self,title,note) != QMessageBox.StandardButton.Yes:
+            return
+        self.maintenance_worker = MaintenanceWorker(self.adb,self.serial,self.state[0],action,self)
+        self.maintenance_worker.outcome.connect(self.maintenance_outcome, Qt.ConnectionType.QueuedConnection)
+        self.maintenance_worker.finished.connect(self.maintenance_finished)
+        self.controls()
+        self.message('Ejecutando mantenimiento…','#c7a5cb')
+        self.maintenance_worker.start()
+
+    def maintenance_outcome(self,message,error):
+        self.message(message,'#f87171' if error else '#4ade80')
+
+    def maintenance_finished(self):
+        worker,self.maintenance_worker = self.maintenance_worker,None
+        if worker:
+            worker.deleteLater()
+        self.controls()
 
     def message(self, text, color='#4ade80'):
         self.status.setText(text)
@@ -122,6 +312,7 @@ class OptimizerDialog(QDialog):
     def refresh(self):
         if self.operation is None:
             self.state = None
+            self.clear_visuals()
             self.intent = None
             self.message('Leyendo configuración…', '#94a3b8')
             self.start('read', READ)
@@ -171,12 +362,23 @@ class OptimizerDialog(QDialog):
     def display(self, state, backup):
         self.state, self.backup = state, backup
         identity, values, m, method, _ = state
-        self.memory.setText(f'RAM disponible: {m["MemAvailable"]/1024:.0f} de {m["MemTotal"]/1024:.0f} MiB  |  '
-                            f'Swap libre: {m["SwapFree"]/1024:.1f} de {m["SwapTotal"]/1024:.1f} MiB')
-        self.current.setText('Animaciones actuales: ventana ' + values[KEYS[0]] +
-                             '  |  transición ' + values[KEYS[1]] + '  |  duración ' + values[KEYS[2]])
-        self.identity_label.setText({'android_id': 'Identificación: Android ID válido.', 'serial': 'Identificación: número de serie alternativo; requiere verificar el S/N antes de modificar.', 'none': 'Identificación: no verificable; solo lectura.'}[method])
-        self.recovery.setText('Respaldo local: disponible (' + ' / '.join(backup[k] for k in KEYS) + ')' if backup is not None else ('Respaldo local: todavía no hay cambios registrados para esta identidad.' if identity else 'Respaldo local: no verificable sin identidad.'))
+        self.set_metric(self.memory, self.ram_bar, m['MemAvailable'], m['MemTotal'], 0)
+        self.set_metric(self.swap, self.swap_bar, m['SwapFree'], m['SwapTotal'], 1)
+        for dial, key in zip(self.dials, KEYS):
+            dial.set_value(values[key])
+        if backup is not None:
+            self.set_info(self.recovery, self.recovery_values, 'Disponible',
+                          'Valores guardados: ' + ' / '.join(backup[k] for k in KEYS), '#8ce0ab')
+        elif identity:
+            self.set_info(self.recovery, self.recovery_values, 'Sin respaldo', 'Se guardará antes del primer cambio.')
+        else:
+            self.set_info(self.recovery, self.recovery_values, 'No verificable', 'Identidad no confirmada.', '#e8bd8c')
+        if method == 'android_id':
+            self.set_info(self.identity_label, self.identity_detail, 'Android ID válido', '', '#8ce0ab')
+        elif method == 'serial':
+            self.set_info(self.identity_label, self.identity_detail, 'Serie alternativa', 'Verifica el S/N al aplicar o restaurar.', '#e8bd8c')
+        else:
+            self.set_info(self.identity_label, self.identity_detail, 'Solo lectura', 'No se encontró una identidad verificable.', '#e8bd8c')
 
     def on_timeout(self):
         if self.operation is not None:
@@ -187,6 +389,7 @@ class OptimizerDialog(QDialog):
         self.operation = None
         self.intent = None
         self.state = None
+        self.clear_visuals()
         self.message(text + ' Actualiza el diagnóstico. Si hubo cambios parciales, el respaldo se conserva.', '#f87171')
         self.controls()
 
@@ -254,7 +457,7 @@ class OptimizerDialog(QDialog):
         self.controls()
 
     def done(self, result):
-        if self.operation not in (None, 'read'):
+        if self.maintenance_worker is not None or self.operation not in (None, 'read'):
             return  # Preserve the backup/write/verify sequence; each step has a timeout.
         self.release_process(kill=True)
         self.operation = None
