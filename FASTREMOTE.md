@@ -9,7 +9,7 @@
 4. Ejecuta ` .\.venv\Scripts\python.exe main.py `.
 
 ## Mando
-- FastRemote se inicia al seleccionar una TV ADB por IPv4 privada. Reutiliza el certificado de la prueba,
+- En Beta 2, seleccionar una TV consulta el servicio de Android, la biblioteca local y la presencia de los archivos de vinculación. Pulsa Usar FastRemote para iniciar la conexión por IPv4 privada. Reutiliza el certificado de la prueba,
   guardado en %LOCALAPPDATA%\RibbonTV\FastRemote-test\<IP>, no en el repositorio.
 - Si la TV pide autorización, pulsa Vincular e introduce el código de 6 caracteres.
 - En caso de pérdida de conexión pulsa Reconectar. El modo ADB de respaldo es explícito.
@@ -24,4 +24,4 @@
 
 ## Validación
 Pruebas: `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`.
-La prueba independiente funcionó en la TCL del usuario; el nuevo puente Qt necesita verificarse en Windows.
+En TCL BeyondTV se verificaron 25 teclas por FastRemote y 26 por ADB. Entradas utiliza ADB, incluso durante una sesión nativa.

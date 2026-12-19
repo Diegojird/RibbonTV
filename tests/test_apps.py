@@ -12,6 +12,13 @@ def inventory(disabled=False, extra_home=''):
 
 
 class AppPolicyTests(unittest.TestCase):
+    def test_verified_stop_requires_flag_and_process_check(self):
+        pkg = Package('org.player', False, False, False)
+        proof = 'User 0: ceDataInode=123 installed=true stopped=true\n@@PROCESSES@@\nNAME\nsystem_server\n'
+        self.assertTrue(action_result([pkg], pkg.name, 'stop', proof)[1])
+        for bad in ('', proof.replace('true', 'false'), proof+'org.player:media', proof+'org.player', proof.split('@@')[0]):
+            self.assertFalse(action_result([pkg], pkg.name, 'stop', bad)[1])
+
     def test_media_allowlist_and_state(self):
         for name in SYSTEM_MEDIA:
             active = Package(name, True, False, False)
@@ -58,3 +65,34 @@ class AppPolicyTests(unittest.TestCase):
         for data in ('', inventory().replace('@@HOME@@','@@USER@@'), inventory().replace('com.google.android.tvlauncher/.MainActivity','Error: unable to query')):
             with self.assertRaises(ValueError):
                 parse_inventory(data)
+
+    def test_inventory_conflicts_are_rejected(self):
+        for bad in (inventory().replace('com.example.player', 'android'),
+                    inventory().replace('@@DISABLED@@', '@@DISABLED@@\npackage:com.missing')):
+            with self.assertRaises(ValueError):
+                parse_inventory(bad)
+
+    def test_policy_and_package_protection_are_independent(self):
+        from core.apps import policy_confirmed_args
+        from core.capabilities import CapabilityStatus, DeviceCapabilities
+        from core.device_policy import build_device_policy
+
+        available = CapabilityStatus.AVAILABLE
+        readonly = build_device_policy(DeviceCapabilities(app_inventory=available))
+        self.assertFalse(readonly.allow_launcher_changes)
+        user = Package('com.example.player', False, False, False)
+        with self.assertRaises(ValueError):
+            policy_confirmed_args('tv', user, [user], 'stop', readonly)
+        missing = build_device_policy(DeviceCapabilities(package_management=available))
+        self.assertFalse(missing.allow_package_changes)
+        policy = build_device_policy(DeviceCapabilities(app_inventory=available, package_management=available))
+        self.assertFalse(policy.allow_launcher_changes)
+        with self.assertRaises(ValueError):
+            policy_confirmed_args('tv', user, [user], 'stop', policy)
+        from core.device_policy import DevicePolicy
+        policy = DevicePolicy(allow_package_changes=True, identity='a'*64, actions=frozenset({'stop'}))
+        self.assertEqual(policy_confirmed_args('tv', user, [user], 'stop', policy)[-1], user.name)
+        for critical in (Package('com.android.systemui', False, False, False),
+                         Package('com.example.home', False, False, True)):
+            with self.assertRaises(ValueError):
+                policy_confirmed_args('tv', critical, [critical], 'stop', policy)

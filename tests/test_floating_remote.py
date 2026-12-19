@@ -40,6 +40,8 @@ with TemporaryDirectory() as tmp, patch.object(QTimer, 'singleShot'), patch(
     w.devices.addItem(serial, serial)
     w.devices.blockSignals(False)
     w.home_remote.set_target(w.adb, serial)
+    assert w.direct.mode == "adb" and not remotes
+    w.direct.toggle()
     w.show()
     for _ in range(50):
         w.direct.pump()

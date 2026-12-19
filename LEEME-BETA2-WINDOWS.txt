@@ -1,0 +1,27 @@
+RibbonTV v0.9.0-beta.2 · Windows x64 · Obsidian Cinema
+
+Inicio
+1. Extrae todo el ZIP en una carpeta nueva. Conserva _internal y platform-tools junto a RibbonTV.exe.
+2. Ejecuta RibbonTV.exe en Windows 11 de 64 bits. No hace falta instalar Python.
+3. En Conexión, selecciona tu televisión autorizada o indica su dirección ADB en tu red de confianza.
+4. Si Android solicita autorización, comprueba el equipo antes de aceptarla. Desactiva la depuración cuando termines de usarla.
+
+Qué puedes comprobar
+• Consulta las métricas de CPU, memoria y almacenamiento y el inventario de aplicaciones y launchers.
+• Las capturas se comprueban en cada intento. Si hay indicios de contenido protegido, prueba en la pantalla de inicio.
+• ADB es el modo inicial. Para probar la conexión nativa pulsa Usar FastRemote. La primera vinculación puede requerir un código de la TV y crear credenciales locales. No compartas tus claves.
+• El diagnóstico pasivo no pulsa teclas. La simulación de navegación usa datos ficticios. Los botones del mando real sí actúan en la TV.
+• Los resultados anteriores se muestran solo con un registro local coincidente. Una instalación nueva no incluye historiales personales.
+
+Límites de esta beta
+• El diagnóstico solo consulta la TV. Cada acción requiere confirmación y una nueva comprobación. Android puede rechazar una solicitud aunque declare los permisos.
+• Se protege el inicio, el sistema y los servicios esenciales. Desinstalar una app de usuario puede borrar sus datos. En Netflix, YouTube y Prime Video del sistema solo se permite detener, activar o desactivar.
+• El cambio de inicio se limita a Google TV Launcher (com.google.android.tvlauncher) y Projectivy. Si Google estaba desactivado y Projectivy era el inicio, se guarda un respaldo local antes de activar Google. Usa Restaurar Projectivy desde el mismo PC para volver. Solo con tu confirmación y tras verificar Projectivy se devuelve Google a su estado desactivado original. Mantén ADB conectado durante el proceso.
+• La detención se comprueba mediante el indicador de Android y la lista de procesos. El historial local de resultados no concede permisos.
+• En TCL BeyondTV se verificaron 25 teclas nativas de FastRemote. Entradas usa ADB. Otros modelos pueden comportarse de forma distinta.
+• El optimizador guarda las tres escalas de animación antes de cambiarlas. Solo se restauran animaciones de la misma TV y versión de firmware. Limpiar caché no se puede deshacer.
+• La gestión requiere Android 10 o posterior, usuario 0, identidad y permisos reconocibles. Si no se pueden confirmar, las acciones afectadas quedan bloqueadas.
+• Entradas y los accesos directos a aplicaciones usan ADB incluso en modo FastRemote.
+• El comportamiento de las teclas depende de la app activa. Avance y retroceso se comprobaron en la vista previa de YouTube.
+• Si otra aplicación utiliza una versión distinta del servidor ADB, este puede reiniciarse e interrumpir su conexión.
+• La aplicación no está firmada digitalmente. Verifica la suma SHA-256 del ZIP antes de instalarlo.

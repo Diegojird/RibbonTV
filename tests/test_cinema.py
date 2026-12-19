@@ -74,19 +74,19 @@ with patch.object(QTimer, 'singleShot'):
                 d.search.setText('Netflix')
                 assert d.gallery.count() == 1
                 d.gallery.setCurrentRow(0)
-                assert d.buttons['stop'].isEnabled() and d.buttons['disable'].isEnabled()
+                assert not any(button.isEnabled() for button in d.buttons.values())
                 assert not d.buttons['uninstall'].isEnabled() and not d.buttons['enable'].isEnabled()
                 d.change_view()
                 assert d.selected().name == 'com.netflix.ninja'
-                assert d.buttons['stop'].isEnabled() and d.buttons['disable'].isEnabled()
+                assert not any(button.isEnabled() for button in d.buttons.values())
                 assert not d.buttons['uninstall'].isEnabled() and not d.buttons['enable'].isEnabled()
                 d.search.setText('com.example.disabled')
                 d.table.selectRow(0)
-                assert d.buttons['enable'].isEnabled()
+                assert not d.buttons['enable'].isEnabled()
                 assert not d.buttons['disable'].isEnabled()
                 d.change_view()
                 assert d.selected().name == 'com.example.disabled'
-                assert d.buttons['enable'].isEnabled()
+                assert not d.buttons['enable'].isEnabled()
             elif key == 'optimizer':
                 assert len(d.dials)==3
                 d.display(('fake', dict.fromkeys(KEYS,'0.5'), {'MemAvailable':1024,'MemTotal':2048,'SwapFree':0,'SwapTotal':0}, 'android_id', None),None)
@@ -98,7 +98,9 @@ with patch.object(QTimer, 'singleShot'):
                 d.controls()
                 assert 'activo' in d.launcher_states[0].text()
                 assert 'Actividades HOME habilitadas:' in d.inventory.toPlainText()
-                assert d.original.isEnabled() and not d.projectivy.isEnabled()
+                assert not d.original.isEnabled() and not d.projectivy.isEnabled()
+                d.start('blocked')
+                assert d.worker is None
             elif key == 'screenshots':
                 assert not d.save_button.isEnabled()
                 assert not d.recent
@@ -108,7 +110,9 @@ with patch.object(QTimer, 'singleShot'):
                 d.current = TV().backup()
                 d.saved = copy.deepcopy(d.current)
                 d.render()
-                assert d.restore_button.isEnabled()
+                assert not d.restore_button.isEnabled()
+                d.restore()
+                assert d.worker is None
                 assert d.comparison_table.item(0,1).text() == d.current['created_utc'].replace('T',' ')[:19]
                 assert 'Paquetes ausentes' in d.preview.toPlainText()
                 d.details_button.click()

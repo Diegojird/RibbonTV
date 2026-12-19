@@ -21,6 +21,8 @@ def parse_snapshot(text: str) -> Metrics:
         line = line.strip()
         if line.startswith('@@') and line.endswith('@@'):
             current = line[2:-2]
+            if current in sections:
+                raise ValueError('Sección duplicada.')
             sections[current] = []
         elif current is not None and line:
             sections[current].append(line)
@@ -30,7 +32,7 @@ def parse_snapshot(text: str) -> Metrics:
 
     cpu_line = next(line for line in sections['CPU'] if line.split()[0] == 'cpu')
     fields = [int(x) for x in cpu_line.split()[1:9]]
-    if len(fields) < 4:
+    if len(fields) < 4 or min(fields) < 0 or not sum(fields):
         raise ValueError('Datos de CPU incompletos')
     idle = fields[3] + (fields[4] if len(fields) > 4 else 0)
     mem = {}
@@ -44,6 +46,9 @@ def parse_snapshot(text: str) -> Metrics:
                      int(disk[1]), int(disk[3]))
     if result.ram_total <= 0 or result.disk_total <= 0:
         raise ValueError('Capacidad no válida')
+    if not (0 <= result.ram_available <= result.ram_total and
+            0 <= result.disk_available <= result.disk_total):
+        raise ValueError('Disponibilidad fuera de rango.')
     return result
 
 

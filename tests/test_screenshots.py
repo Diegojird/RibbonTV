@@ -1,7 +1,7 @@
 import struct
 import unittest
 import zlib
-from core.screenshots import capture_args, png_dimensions, PNG_SIGNATURE
+from core.screenshots import has_secure_layer, capture_args, png_dimensions, PNG_SIGNATURE
 
 
 def chunk(tag, payload):
@@ -14,6 +14,13 @@ def sample_png(width=1, height=1):
 
 
 class ScreenshotTests(unittest.TestCase):
+    def test_secure_layer_marker(self):
+        self.assertTrue(has_secure_layer('  isSecure=true geomUsesSourceCrop=false\r\n'))
+        for output in ('', 'isEnabled=true isSecure=true usesClientComposition=true',
+                       'isSecure=false geomUsesSourceCrop=true', 'Permission denied',
+                       'Error: isSecure=true geomUsesSourceCrop=true'):
+            self.assertFalse(has_secure_layer(output))
+
     def test_target_is_explicit(self):
         self.assertEqual(capture_args('tv.example:5555'), ['-s', 'tv.example:5555', 'exec-out', 'screencap', '-p'])
 

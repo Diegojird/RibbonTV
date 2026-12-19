@@ -142,6 +142,10 @@ class NumberPad(InputWindow):
         remote.activity_changed.connect(self.update_controls)
         self.update_controls()
 
+    def update_key_hints(self):
+        for button in self.command_buttons:
+            self.remote.apply_key_hint(button, button.remote_action)
+
     def update_controls(self):
         usable = not self.remote.busy or self.remote.key_mode
         for button in self.command_buttons:
@@ -151,6 +155,8 @@ class NumberPad(InputWindow):
         button=action_button(text,callback,68,graphic)
         button.setObjectName('inputNumberKey')
         button.setFixedSize(68,68)
+        button.remote_action = graphic if graphic else 'digit_' + text
+        button.base_hint = tooltip or text
         self.command_buttons.append(button)
         if tooltip:
             button.setToolTip(tooltip)
@@ -252,6 +258,9 @@ class TextKeyboard(InputWindow):
         actions.addWidget(self.send_button, 2)
         self.enter_button = action_button('Enter TV', lambda: self.tv_key('enter', 'Enter'), graphic='enter')
         self.delete_button = action_button('Borrar TV', lambda: self.tv_key('delete', 'Borrar'), graphic='delete')
+        self.enter_button.base_hint = self.enter_button.text()
+        self.delete_button.base_hint = self.delete_button.text()
+        self.send_button.setToolTip('Envío de texto libre sin verificar')
         actions.addWidget(self.enter_button)
         actions.addWidget(self.delete_button)
         layout.addLayout(actions)
@@ -273,6 +282,10 @@ class TextKeyboard(InputWindow):
         remote.activity_changed.connect(self.update_controls)
         self.update_controls()
         self.editor.setFocus()
+
+    def update_key_hints(self):
+        self.remote.apply_key_hint(self.enter_button, 'enter')
+        self.remote.apply_key_hint(self.delete_button, 'delete')
 
     def update_controls(self, *_):
         if not hasattr(self, 'send_button'):

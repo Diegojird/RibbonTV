@@ -8,6 +8,7 @@ from core.capabilities import (
     default_capabilities,
     detect_app_inventory,
     detect_capabilities,
+    detect_performance_metrics,
 )
 
 
@@ -70,6 +71,25 @@ class CapabilityTests(unittest.TestCase):
             capabilities.launcher_management,
             CapabilityStatus.UNKNOWN
         )
+
+    @patch("core.adb.run_shell")
+    def test_command_help_and_partial_errors_are_not_inventory(self, shell):
+        for output in ("pm disable-user PACKAGE", "package:", "package:com.ok\nPermission denied"):
+            shell.return_value = output
+            self.assertEqual(detect_capabilities("adb", "tv"), default_capabilities())
+            shell.assert_called_once_with("adb", "tv", "pm list packages --user 0")
+            shell.reset_mock()
+
+
+    def test_metrics_require_consistent_cpu_memory_and_storage(self):
+        valid = ('@@CPU@@\ncpu 10 0 30 60\n@@RAM@@\nMemTotal: 1024 kB\n'
+                 'MemAvailable: 512 kB\n@@DISK@@\n/data 4096 1024 3072 25% /data')
+        status, data = detect_performance_metrics(valid)
+        self.assertIs(status, CapabilityStatus.AVAILABLE)
+        self.assertEqual(data.cpu, (100, 60))
+        for output in ('', valid.replace('512', '2048'), valid.replace('3072', '-1'),
+                       valid.replace('cpu ', 'cpu0 '), valid + '\n@@CPU@@\ncpu 1 2 3 4'):
+            self.assertEqual(detect_performance_metrics(output), (CapabilityStatus.UNAVAILABLE, None))
 
 
 if __name__ == "__main__":

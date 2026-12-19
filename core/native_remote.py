@@ -29,13 +29,18 @@ def native_host(serial):
     return str(address) if any(address in net for net in _NETWORKS) else None
 
 
-def credential_paths(host):
+def credential_locations(host):
     if native_host(f"{host}:5555") != host:
         raise ValueError("Dirección local inválida.")
     base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
     directory = base / "RibbonTV" / "FastRemote-test" / host
-    directory.mkdir(parents=True, exist_ok=True)
     return directory / "client-cert.pem", directory / "client-key.pem"
+
+
+def credential_paths(host):
+    cert, key = credential_locations(host)
+    cert.parent.mkdir(parents=True, exist_ok=True)
+    return cert, key
 
 
 def normalize_code(code):
@@ -85,13 +90,15 @@ class NativeSession:
         remote, self.remote = self.remote, None
         self.disconnect(remote)
 
-    def select(self, host):
+    def select(self, host, connect=True):
         if host == self.host:
             return
         self.cancel()
         self.host = host
-        if self.host:
+        if self.host and connect:
             self.start()
+        elif self.host:
+            self.publish("paused", "FastRemote sin conectar")
         else:
             self.publish("none", "FastRemote requiere una TV por IP local.")
 

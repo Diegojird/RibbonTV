@@ -1,6 +1,7 @@
 """Export/import configuration snapshots without blocking the GUI thread."""
 from pathlib import Path
 from datetime import datetime
+from core.device_policy import observation_hint, record_observation, DevicePolicy, policy_read, split_policy, require_permission
 from PySide6.QtCore import QProcess, QTimer, QThread, Signal, Slot, QSaveFile, QIODevice, Qt, QSettings, QStandardPaths
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                QPlainTextEdit, QFileDialog, QFrame, QWidget, QListWidget, QListWidgetItem, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView)
@@ -9,7 +10,7 @@ from ui.cinema import panel
 from ui.obsidian import ResponsiveRow, icon
 from PySide6.QtGui import QColor
 from core.backups import snapshot, encode, decode, restore_animations, MAX_FILE
-from core.optimizer import KEYS
+from core.optimizer import KEYS, READ
 from core.launchers import INVENTORY_READ, run_shell
 
 
@@ -21,7 +22,14 @@ class RestoreWorker(QThread):
 
     def run(self):
         try:
-            result = restore_animations(lambda cmd: run_shell(self.adb, self.serial, cmd), self.saved)
+            def command(cmd):
+                if cmd not in (READ, 'am get-current-user'):
+                    require_permission(lambda query: run_shell(self.adb, self.serial, query),
+                                       self.saved['identity'], 'profile')
+                return run_shell(self.adb, self.serial, cmd)
+            result = restore_animations(command, self.saved)
+            if result.startswith('Animaciones restauradas'):
+                record_observation(self.saved['identity'], 'import')
             self.outcome.emit(result, False)
         except Exception as exc:
             self.outcome.emit(str(exc), True)
@@ -31,6 +39,7 @@ class BackupsDialog(QDialog):
     def __init__(self, adb, serial, parent=None):
         super().__init__(parent)
         self.adb, self.serial = adb, serial
+        self.device_policy = DevicePolicy()
         self.current = self.saved = self.process = self.worker = None
         self.settings = QSettings('RibbonTV','Backups')
         self.folder = self.settings.value('folder',QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)) or str(Path.home())
@@ -54,7 +63,7 @@ class BackupsDialog(QDialog):
         recover, recover_layout = panel('Restaurar respaldo', 'refresh')
         recover_layout.setContentsMargins(12,8,12,8)
         recover_layout.setSpacing(6)
-        description = QLabel('Abrir un JSON de esta misma TV y restaurar únicamente las animaciones.')
+        description = QLabel('Compara un JSON con esta TV. Solo se restauran animaciones con permiso y confirmación.')
         description.setWordWrap(True)
         recover_layout.addWidget(description)
         self.file_label = QLabel('Ningún archivo abierto')
@@ -180,7 +189,8 @@ class BackupsDialog(QDialog):
         self.history_list.setEnabled(idle)
         self.export_button.setEnabled(idle and self.current is not None)
         self.import_button.setEnabled(idle)
-        self.restore_button.setEnabled(idle and self.current is not None and self.saved is not None and self.current['identity'] == self.saved['identity'])
+        self.restore_button.setToolTip(observation_hint(self.current['identity'], 'import') if self.current else '')
+        self.restore_button.setEnabled(self.device_policy.allow_settings_changes and idle and self.current is not None and self.saved is not None and self.current['identity'] == self.saved['identity'])
         self.close_button.setEnabled(self.worker is None)
         self.close_button.setText('Cancelar lectura y volver' if self.process is not None else 'Volver al Dashboard')
 
@@ -238,7 +248,7 @@ class BackupsDialog(QDialog):
                 self.comparison_status.setText('El archivo corresponde a otra identidad. Restauración bloqueada.')
                 self.comparison_status.setStyleSheet('color: #f4acb1;')
             else:
-                self.comparison_status.setText('Identidad verificada · Solo se pueden restaurar las animaciones. Consulta las diferencias si lo necesitas.')
+                self.comparison_status.setText('Identidad verificada · Restauración disponible.' if self.device_policy.allow_settings_changes else 'Identidad verificada · Solo lectura.')
                 self.comparison_status.setStyleSheet('color: #bceacb;')
                 old, new = self.saved['inventory'], self.current['inventory']
                 for label, items in (('Paquetes nuevos desde el respaldo', set(new['installed']) - set(old['installed'])),
@@ -261,7 +271,7 @@ class BackupsDialog(QDialog):
         self.controls()
         self.show_status('Leyendo configuración e inventario…')
         self.timer.start(15000)
-        p.start(self.adb, ['-s', self.serial, 'shell', INVENTORY_READ])
+        p.start(self.adb, ['-s', self.serial, 'shell', policy_read(INVENTORY_READ)])
 
     def release(self, kill=False):
         self.timer.stop()
@@ -303,7 +313,9 @@ class BackupsDialog(QDialog):
                 raise RuntimeError(err.strip() or 'Error ADB.')
             if len(out) > MAX_FILE:
                 raise ValueError('Respuesta demasiado grande.')
-            self.current = snapshot(out.decode('utf-8', errors='replace'))
+            body, policy = split_policy(out.decode('utf-8', errors='replace'))
+            self.current = snapshot(body)
+            self.device_policy = policy.bound(self.current['identity'])
             self.render()
             self.show_status('Diagnóstico actualizado. No se modificó nada.')
         except Exception as exc:
@@ -386,7 +398,7 @@ class BackupsDialog(QDialog):
         self.render()
 
     def restore(self):
-        if not self.restore_button.isEnabled():
+        if not self.device_policy.allow_settings_changes or not self.restore_button.isEnabled():
             return
         if QMessageBox.question(self, 'Restaurar animaciones', '¿Restaurar únicamente las tres animaciones del archivo? '
                                 'Se guardarán los valores actuales en Optimizador. No se cambiarán aplicaciones ni launcher.',

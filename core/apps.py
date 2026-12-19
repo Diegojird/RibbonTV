@@ -11,7 +11,8 @@ PROTECTED = frozenset({
     'com.google.android.tv.remote.service', 'com.google.android.tv.settings',
     'com.google.android.katniss', 'com.google.android.webview',
     'com.google.android.apps.mediashell', 'com.google.android.ext.services',
-    'com.google.android.ext.shared',
+    'com.google.android.ext.shared', 'com.google.android.apps.tv.launcherx',
+    'com.google.android.inputmethod.latin', 'com.google.android.tungsten.setupwraith',
 })
 # Only these exact, recognized media packages receive limited system permissions.
 SYSTEM_MEDIA = frozenset({
@@ -96,6 +97,8 @@ def parse_inventory(output):
     user = packages('@@USER@@')
     system = packages('@@SYSTEM@@')
     disabled = packages('@@DISABLED@@')
+    if not system or user & system or not disabled <= user | system:
+        raise ValueError('Inventario de paquetes incompleto o contradictorio.')
     home = set()
     for line in sections['@@HOME@@']:
         match = COMPONENT.fullmatch(line)
@@ -131,11 +134,45 @@ def confirmed_args(serial, baseline, current, action):
     return action_args(serial, present, action)
 
 
-def action_result(packages, name, action):
+def policy_confirmed_args(serial, baseline, current, action, policy):
+    """Require device policy approval before modifying applications."""
+
+    if (not policy.identity or not policy.allow_package_changes or not policy.permits(action)
+            or baseline.name in policy.protected):
+        raise ValueError(
+            "La administración de aplicaciones no está autorizada "
+            "para este dispositivo."
+        )
+
+    return confirmed_args(serial, baseline, current, action)
+
+
+def verification_read(package, action):
+    if action != 'stop':
+        return INVENTORY
+    if not package.can_apply('stop'):
+        raise ValueError('Paquete no autorizado.')
+    return (INVENTORY + ' && echo @@STOP@@ && dumpsys package ' + package.name
+            + " | grep 'User 0: ' && echo @@PROCESSES@@ && ps -A -o NAME")
+
+
+def stop_verified(output, name):
+    details, marker, processes = output.partition('@@PROCESSES@@')
+    rows = [line for line in details.splitlines() if 'User 0: ' in line
+            and 'installed=true' in line and 'ceDataInode=0 ' not in line]
+    names = processes.split()
+    return bool(marker and len(rows) == 1 and 'stopped=true' in rows[0].split()
+                and names and names[0] == 'NAME' and 'system_server' in names
+                and not any(proc == name or proc.startswith(name + ':') for proc in names))
+
+
+def action_result(packages, name, action, evidence=''):
     """Verify the changes that package inventory actually observes."""
     present = next((p for p in packages if p.name == name), None)
     if action == 'stop':
-        return 'Se envió la orden de detención. Android no informa aquí si la app continúa ejecutándose.', True
+        if present and stop_verified(evidence, name):
+            return 'Detención verificada para el usuario 0. Sin procesos visibles de la aplicación.', True
+        return 'Android no confirmó la detención de la aplicación.', False
     expected = (present is None if action == 'uninstall' else
                 present is not None and present.disabled == (action == 'disable'))
     if not expected:

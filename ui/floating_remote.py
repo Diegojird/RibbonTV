@@ -85,14 +85,15 @@ class FloatingRemoteWindow(QWidget):
         self.content.activate()
         self.adjustSize()
         desired = max(550, self.card.sizeHint().height()+2)
-        self.resize(310, desired)
+        width = max(310, self.card.minimumSizeHint().width()+2)
+        self.resize(width, desired)
         saved = self.settings.value('remote/floating/longGeometry')
         restored = isinstance(saved, QByteArray) and not saved.isEmpty() and self.restoreGeometry(saved)
         if not restored:
             # Keep the old position, but adopt the newly approved proportions.
             legacy = self.settings.value('remote/floating/framelessGeometry')
             restored = isinstance(legacy, QByteArray) and not legacy.isEmpty() and self.restoreGeometry(legacy)
-            self.resize(310, desired)
+            self.resize(width, desired)
             if not restored:
                 screen = owner.screen() or QApplication.primaryScreen()
                 if screen is not None:

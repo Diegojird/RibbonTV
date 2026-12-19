@@ -2,7 +2,10 @@
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QProcess, QSaveFile, QIODevice, QTimer, Qt, QSize, QRectF, QSettings, QStandardPaths
+from core.capabilities import CapabilityStatus
+from core.screenshots import SECURE_LAYER_READ, has_secure_layer
+from ui.adb_runner import AdbRunner
+from PySide6.QtCore import Signal, QByteArray, QProcess, QSaveFile, QIODevice, QTimer, Qt, QSize, QRectF, QSettings, QStandardPaths
 from PySide6.QtGui import QImage, QPixmap, QIcon, QPainter, QBrush
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout,
                                QLabel, QPushButton, QSizePolicy, QVBoxLayout, QToolButton, QGridLayout, QScrollArea, QWidget, QFrame)
@@ -88,9 +91,14 @@ class CapturePreview(QLabel):
 
 
 class ScreenshotsDialog(QDialog):
+    capability_changed = Signal(str, object)
+
     def __init__(self, adb, serial, parent=None):
         super().__init__(parent)
         self.adb, self.serial = adb, serial
+        self.layer_check = AdbRunner(self)
+        self.layer_check.completed.connect(self.layer_check_finished)
+        self.capture_status = CapabilityStatus.UNKNOWN
         self.process = None
         self.data = b''
         self.image = QImage()
@@ -207,7 +215,8 @@ class ScreenshotsDialog(QDialog):
         note.setWordWrap(True)
         note.setObjectName('muted')
         layout.addWidget(note)
-        self.status = QLabel('Listo para capturar.')
+        self.status = QLabel('La captura se verificará al solicitarla.')
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         layout.addStretch(1)
@@ -222,7 +231,7 @@ class ScreenshotsDialog(QDialog):
         self.controls()
 
     def controls(self):
-        idle = self.process is None
+        idle = self.process is None and not self.layer_check.busy
         self.capture_button.setEnabled(idle)
         self.save_button.setEnabled(idle and not self.image.isNull())
         self.copy_button.setEnabled(idle and not self.image.isNull())
@@ -238,24 +247,65 @@ class ScreenshotsDialog(QDialog):
         self.status.setText(text)
         self.status.setStyleSheet('color: #f87171;' if error else 'color: #4ade80;')
 
+    def set_capture_status(self, status):
+        self.capture_status = status
+        protected = status is CapabilityStatus.POSSIBLY_PROTECTED
+        failed = status is CapabilityStatus.UNAVAILABLE
+        self.capture_button.setText('Reintentar captura' if failed or protected else 'Capturar pantalla')
+        if protected:
+            self.status.setText('Posible contenido protegido. La última captura llegó vacía y Android informó '
+                                'de una capa segura. Prueba en otra pantalla.')
+            self.status.setStyleSheet('color: #fbbf24;')
+        elif failed:
+            self.show_status('Captura no disponible. Puedes reintentar.', True)
+        elif status is CapabilityStatus.AVAILABLE:
+            self.show_status('La última captura fue válida. Se verificará de nuevo al capturar.')
+
+    def publish_capture_status(self, status):
+        self.set_capture_status(status)
+        self.capability_changed.emit(self.serial, status)
+
+    def layer_check_finished(self, result):
+        self.controls()
+        if result.ok and not result.error_text.strip() and has_secure_layer(result.text):
+            self.publish_capture_status(CapabilityStatus.POSSIBLY_PROTECTED)
+        else:
+            self.capture_failed('La TV devolvió una captura vacía. Puedes reintentar.',
+                                CapabilityStatus.UNAVAILABLE)
+
+    def capture_failed(self, message, status=CapabilityStatus.UNKNOWN):
+        self.publish_capture_status(status)
+        self.show_status('Captura no disponible. ' + message, True)
+
     def capture(self):
-        if self.process is not None:
+        if self.process is not None or self.layer_check.busy:
             return
         try:
             args = capture_args(self.serial)
             process = QProcess(self)
             self.process = process
             self.buffer.clear()
+            # Keep previous images in the gallery only, never as the new result.
+            self.selected_index = -1
+            for button in self.thumb_buttons:
+                button.setChecked(False)
+            self.data = b''
+            self.image = QImage()
+            self.preview.set_source(self.image)
+            for field in self.capture_fields.values():
+                field.setText('—')
             process.readyReadStandardOutput.connect(self.read_output)
             process.finished.connect(self.capture_finished)
             process.errorOccurred.connect(self.capture_error)
             self.controls()
+            # The foreground surface may have changed since the last attempt.
+            self.publish_capture_status(CapabilityStatus.UNKNOWN)
             self.show_status('Capturando pantalla…')
             self.timer.start(15000)
             process.start(self.adb, args)
         except Exception as exc:
             self.stop_process(kill=True)
-            self.show_status(str(exc), True)
+            self.capture_failed(str(exc))
 
     def read_output(self):
         if self.process is None:
@@ -263,7 +313,7 @@ class ScreenshotsDialog(QDialog):
         self.buffer.extend(bytes(self.process.readAllStandardOutput()))
         if len(self.buffer) > MAX_PNG_BYTES:
             self.stop_process(kill=True)
-            self.show_status('La captura superó el tamaño permitido.', True)
+            self.capture_failed('La captura superó el tamaño permitido.', CapabilityStatus.UNAVAILABLE)
 
     def stop_process(self, kill=False):
         self.timer.stop()
@@ -291,10 +341,14 @@ class ScreenshotsDialog(QDialog):
     def capture_timeout(self):
         if self.process is not None:
             self.stop_process(kill=True)
-            self.show_status('ADB no respondió en 15 segundos. Puedes reintentar o cerrar.', True)
+            self.capture_failed('ADB no respondió en 15 segundos. Puedes reintentar o cerrar.')
 
     def cancel_capture(self):
-        if self.process is not None:
+        if self.layer_check.busy:
+            self.layer_check.cancel()
+            self.controls()
+            self.capture_failed('Captura vacía. Diagnóstico cancelado.', CapabilityStatus.UNAVAILABLE)
+        elif self.process is not None:
             self.stop_process(kill=True)
             self.show_status('Captura cancelada. No se modificó la TV.')
 
@@ -302,7 +356,7 @@ class ScreenshotsDialog(QDialog):
         if self.process is not None and error == QProcess.ProcessError.FailedToStart:
             message = self.process.errorString()
             self.stop_process(kill=True)
-            self.show_status('No se pudo ejecutar ADB: ' + message, True)
+            self.capture_failed('No se pudo ejecutar ADB: ' + message)
 
     def capture_finished(self, code, exit_status):
         if self.process is None:
@@ -314,7 +368,15 @@ class ScreenshotsDialog(QDialog):
         data = bytes(self.buffer)
         self.stop_process()
         if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
-            self.show_status('No se pudo capturar: ' + (errors[:500] or 'Error de ADB'), True)
+            self.capture_failed('No se pudo capturar: ' + (errors[:500] or 'Error de ADB'))
+            return
+        if not data:
+            if errors:
+                self.capture_failed(errors[:500])
+                return
+            self.show_status('Captura vacía. Comprobando si hay capas seguras…')
+            self.layer_check.start(self.adb, ['-s', self.serial, 'shell', SECURE_LAYER_READ], 5000)
+            self.controls()
             return
         try:
             width, height = png_dimensions(data)
@@ -322,7 +384,7 @@ class ScreenshotsDialog(QDialog):
             if image.isNull() or image.width() != width or image.height() != height:
                 raise ValueError('No se pudo decodificar la imagen PNG.')
         except (ValueError, RuntimeError) as exc:
-            self.show_status(str(exc), True)
+            self.capture_failed(str(exc), CapabilityStatus.UNAVAILABLE)
             return
         self.data, self.image = data, image
         thumb = QPixmap.fromImage(image).scaled(130, 74, Qt.AspectRatioMode.KeepAspectRatio,
@@ -336,7 +398,8 @@ class ScreenshotsDialog(QDialog):
         self.set_details(self.recent[0])
         self.update_preview()
         self.controls()
-        self.show_status('Captura obtenida. Puedes guardarla o copiarla.')
+        self.publish_capture_status(CapabilityStatus.AVAILABLE)
+        self.show_status('Captura disponible. Puedes guardarla o copiarla.')
 
     def render_thumbnails(self):
         for button in self.thumb_buttons:
@@ -356,7 +419,7 @@ class ScreenshotsDialog(QDialog):
             self.thumb_buttons.append(button)
 
     def open_recent(self, index):
-        if self.process is not None or not 0 <= index < len(self.recent):
+        if self.process is not None or self.layer_check.busy or not 0 <= index < len(self.recent):
             return
         data, _, width, height, captured = self.recent[index]
         image = QImage.fromData(QByteArray(data))
@@ -457,6 +520,7 @@ class ScreenshotsDialog(QDialog):
             self.show_status('Imagen copiada al portapapeles.')
 
     def done(self, result):
+        self.layer_check.cancel()
         if self.process is not None:
             self.stop_process(kill=True)
         super().done(result)

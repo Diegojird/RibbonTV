@@ -1,4 +1,8 @@
 import unittest
+import os
+import tempfile
+from unittest.mock import patch
+from core.launchers import GOOGLE_READ, ROLE_READ, DISABLE_GOOGLE, can_restore
 from core.launchers import (GOOGLE, PROJECTIVY, ORIGINAL, ALTERNATIVE, HOME, QUERY,
                             RESOLVE, canonical, components, inspect, switch, INVENTORY_COMMANDS, parse_inventory)
 from core.optimizer import READ
@@ -9,7 +13,7 @@ class FakeTV:
         self.disabled = {GOOGLE}
         self.current = ALTERNATIVE
         self.id = 'abc123456789abc'
-        self.fail_after_disable = False
+        self.refuse_home = False
         self.bad_launch = False
         self.writes = []
 
@@ -35,19 +39,69 @@ class FakeTV:
         elif cmd.startswith('pm disable-user'):
             self.disabled.add(GOOGLE)
             self.current = ALTERNATIVE
-            if self.fail_after_disable:
-                raise RuntimeError('simulated timeout')
+            raise AssertionError("Nunca desactivar HOME")
         elif cmd.startswith('am start'):
             return 'Status: timeout' if self.bad_launch else 'Status: ok\n'
         elif cmd.startswith('cmd package set-home-activity'):
-            self.current = ORIGINAL if GOOGLE not in self.disabled else ALTERNATIVE
+            if not self.refuse_home:
+                self.current = cmd.split()[-1]
             return 'Success\n'
         else:
             raise AssertionError(cmd)
         return ''
 
 
+class PriorityTV(FakeTV):
+    role = PROJECTIVY
+
+    def __call__(self, cmd):
+        if cmd == GOOGLE_READ:
+            mode = 3 if GOOGLE in self.disabled else 1
+            return f'User 0: ceDataInode=11 installed=true enabled={mode}'
+        if cmd == ROLE_READ:
+            return 'name=android.app.role.HOME\n holders=' + self.role
+        if cmd == DISABLE_GOOGLE:
+            self.writes.append(cmd)
+            self.disabled.add(GOOGLE)
+            self.current = ALTERNATIVE
+            return 'disabled-user'
+        if cmd.startswith('cmd package set-home-activity'):
+            self.writes.append(cmd)
+            if not self.refuse_home:
+                self.role = cmd.split()[-1].split('/')[0]
+            return 'Success'
+        return super().__call__(cmd)
+
+
 class TestLaunchers(unittest.TestCase):
+    def test_priority_restoration(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
+            tv = PriorityTV()
+            with self.assertRaises(ValueError):
+                switch(tv, inspect(tv), ALTERNATIVE, backed=True, restore=True)
+            self.assertFalse(tv.writes)
+            google, _ = switch(tv, inspect(tv), ORIGINAL, backed=True)
+            self.assertTrue(can_restore(google.identity))
+            self.assertFalse(can_restore('a'*64))
+            tv.refuse_home = True
+            with self.assertRaises(RuntimeError):
+                switch(tv, google, ALTERNATIVE, backed=True, restore=True)
+            self.assertNotIn(DISABLE_GOOGLE, tv.writes)
+            tv.refuse_home = False
+            result, _ = switch(tv, google, ALTERNATIVE, backed=True, restore=True)
+            self.assertEqual(result.current, canonical(ALTERNATIVE))
+            self.assertEqual(result.disabled, {GOOGLE})
+            self.assertFalse(can_restore(result.identity))
+
+    def test_resume_interrupted_restore(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
+            tv = PriorityTV()
+            switch(tv, inspect(tv), ORIGINAL, backed=True)
+            tv.current, tv.role = ALTERNATIVE, PROJECTIVY
+            final, _ = switch(tv, inspect(tv), ALTERNATIVE, backed=True, restore=True)
+            self.assertIn(GOOGLE, final.disabled)
+            self.assertFalse(can_restore(final.identity))
+
     def test_real_indented_home_output(self):
         text = ('4 activities found:\n  Activity #0:\n    priority=2\n'
                 '    ' + ORIGINAL + '\r\n  Activity #1:\n    ' + ALTERNATIVE + '\n')
@@ -72,7 +126,7 @@ class TestLaunchers(unittest.TestCase):
         self.assertEqual(state.current, canonical(ORIGINAL))
         state, _ = switch(tv, state, ALTERNATIVE)
         self.assertEqual(state.current, canonical(ALTERNATIVE))
-        self.assertEqual(tv.disabled, {GOOGLE})
+        self.assertFalse(tv.disabled)
 
     def test_identity_changed_no_writes(self):
         tv = FakeTV()
@@ -90,11 +144,11 @@ class TestLaunchers(unittest.TestCase):
             switch(tv, state, ALTERNATIVE)
         self.assertFalse(tv.disabled)
 
-    def test_partial_failure_recovers_google(self):
+    def test_unchanged_home_does_not_disable_google(self):
         tv = FakeTV()
         state, _ = switch(tv, inspect(tv), ORIGINAL)
-        tv.fail_after_disable = True
-        with self.assertRaisesRegex(RuntimeError, 'recuperó'):
+        tv.refuse_home = True
+        with self.assertRaisesRegex(RuntimeError, 'No se pudo verificar'):
             switch(tv, state, ALTERNATIVE)
         self.assertEqual(tv.current, ORIGINAL)
         self.assertFalse(tv.disabled)

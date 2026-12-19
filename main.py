@@ -13,7 +13,11 @@ from PySide6.QtWidgets import (
     QStackedWidget, QScrollArea, QSizePolicy, QSizeGrip,
 )
 
-from core.metrics import parse_snapshot, cpu_percent
+from dataclasses import replace
+from core.capabilities import CapabilityStatus, default_capabilities, detect_performance_metrics
+from core.metrics import cpu_percent
+from core.fastremote_diagnostic import authentication_reference, authentication_summary, diagnose_fastremote
+from core.remote_capabilities import REMOTE_READ, RemoteEvidence, parse_remote_evidence, verified_adb_keys
 from core.metric_history import MetricHistory, MAX_GAP
 from core.dashboard_overview import Overview, OVERVIEW_READ, OVERVIEW_INTERVAL, parse_overview
 from core.devices import endpoint, authorized_devices, advertised_adb_endpoints
@@ -23,6 +27,7 @@ from ui.chrome import TitleBar, QInputDialog, QMessageBox
 from ui.liquid_scroll import install_liquid_scrollbars, uninstall_liquid_scrollbars
 from ui.adb_runner import AdbRunner
 from ui.remote import RemoteDialog
+from ui.remote_verification import RemoteVerificationDialog
 from ui.floating_remote import FloatingRemoteWindow
 from ui.native_remote import DirectRemote
 from ui.metric_chart import MetricHistoryCard
@@ -34,6 +39,7 @@ from ui.launchers import LaunchersDialog
 from ui.screenshots import ScreenshotsDialog
 from ui.backups import BackupsDialog
 
+VERSION = '0.9.0-beta.2'
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / 'assets'
 
@@ -105,14 +111,14 @@ class MetricCard(GlassFrame):
 
 
 class RibbonTV(QWidget):
-    def __init__(self):
+    def __init__(self, *, offline=False):
         super().__init__()
         self.setObjectName('ribbonRoot')
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         install_liquid_scrollbars()
         self.backdrop = ObsidianBackdrop()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setWindowTitle('RibbonTV v0.9.0-beta.1 — Obsidian Cinema')
+        self.setWindowTitle(f'RibbonTV v{VERSION} — Obsidian Cinema')
         self.setWindowIcon(QIcon(str(ASSETS / 'ribbon-logo.svg')))
         screen = QApplication.primaryScreen()
         area = screen.availableGeometry() if screen is not None else None
@@ -123,6 +129,8 @@ class RibbonTV(QWidget):
         self.direct = DirectRemote(self)
         self.previous_cpu = None
         self.history = MetricHistory()
+        self.capabilities = default_capabilities()
+        self.snapshot_target = None
         self.history_target = None
         self.overview = Overview()
         self.overview_attempt = None
@@ -268,7 +276,7 @@ class RibbonTV(QWidget):
         self.footer_updated = QLabel('Última lectura: —')
         self.footer_updated.setObjectName('footerText')
         footer_layout.addWidget(self.footer_updated)
-        version = QLabel('RibbonTV v0.9.0-beta.1 · Cinema')
+        version = QLabel(f'RibbonTV v{VERSION} · Cinema')
         version.setObjectName('footerText')
         footer_layout.addWidget(version)
         body.addWidget(footer)
@@ -357,9 +365,9 @@ class RibbonTV(QWidget):
         q.addWidget(label)
         self.dashboard_refresh = action_tile('Actualizar\nconexión', 'refresh', 'Actualizar datos de la TV')
         self.dashboard_refresh.clicked.connect(self.refresh_dashboard)
-        self.optimizer_button = action_tile('Optimizar\nsistema', 'optimizer', 'Optimizar sistema')
-        self.apps_button = action_tile('Gestionar\napps', 'apps', 'Gestionar aplicaciones')
-        self.launchers_button = action_tile('Cambiar\nlauncher', 'launchers', 'Cambiar launcher')
+        self.optimizer_button = action_tile('Optimizar\nsistema', 'optimizer', 'Diagnóstico y ajustes con confirmación')
+        self.apps_button = action_tile('Gestionar\napps', 'apps', 'Administrar aplicaciones')
+        self.launchers_button = action_tile('Gestionar\ninicio', 'launchers', 'Administrar launchers')
         self.screenshots_button = action_tile('Capturar\npantalla', 'screenshots', 'Capturar pantalla')
         self.backups_button = action_tile('Crear\nrespaldo', 'backups', 'Respaldo y restauración')
         self.remote_button = action_tile('Control\nremoto', 'remote', 'Control remoto')
@@ -532,6 +540,23 @@ class RibbonTV(QWidget):
         self.remote_connection_status.setWordWrap(True)
         self.remote_connection_status.setObjectName('muted')
         transport_box.addWidget(self.remote_connection_status)
+        self.remote_diagnostic = QLabel()
+        self.remote_diagnostic.setObjectName('muted')
+        self.remote_diagnostic.setWordWrap(True)
+        self.remote_diagnostic.hide()
+        transport_box.addWidget(self.remote_diagnostic)
+        self.fastremote_previously_authenticated = False
+        self.fastremote_keys_recorded = False
+        self.fastremote_auth = QLabel()
+        self.fastremote_auth.setWordWrap(True)
+        self.fastremote_auth.hide()
+        transport_box.addWidget(self.fastremote_auth)
+        self.fastremote_diagnostic = QLabel()
+        self.fastremote_diagnostic.setObjectName('muted')
+        self.fastremote_diagnostic.setWordWrap(True)
+        self.fastremote_diagnostic.setTextFormat(Qt.TextFormat.PlainText)
+        self.fastremote_diagnostic.hide()
+        transport_box.addWidget(self.fastremote_diagnostic)
         transport_actions = QHBoxLayout()
         self.remote_mode_button = QPushButton('Usar ADB')
         self.remote_mode_button.clicked.connect(self.toggle_remote_transport)
@@ -558,6 +583,9 @@ class RibbonTV(QWidget):
         pin.addWidget(self.remote_pin, 1)
         pin.addWidget(self.remote_pin_button)
         transport_box.addLayout(pin)
+        self.remote_simulation_button = QPushButton('Simular navegación sin usar la TV')
+        self.remote_simulation_button.clicked.connect(self.open_remote_simulation)
+        transport_box.addWidget(self.remote_simulation_button)
         manage_cards = ResponsiveRow(threshold=760)
         manage_cards.add(manual_card, 1)
         manage_cards.add(transport, 1)
@@ -574,6 +602,9 @@ class RibbonTV(QWidget):
         self.stack.addWidget(self.connection_page)
         self.select_nav('home')
 
+        self.remote_probe = AdbRunner(self)
+        self.remote_probe.completed.connect(self.remote_probe_finished)
+        self.remote_probe_target = None
         self.runner = AdbRunner(self)
         self.runner.completed.connect(self.on_finished)
         self.poll = QTimer(self)
@@ -591,8 +622,9 @@ class RibbonTV(QWidget):
         self.resize_grip.setObjectName('ribbonResizeGrip')
         self.resize_grip.setFixedSize(15, 12)
         self.position_resize_grip()
-        self.poll.start()
-        QTimer.singleShot(0, self.detect)
+        if not offline:
+            self.poll.start()
+            QTimer.singleShot(0, self.detect)
 
     def paintEvent(self, event):
         if hasattr(self, 'backdrop'):
@@ -631,13 +663,34 @@ class RibbonTV(QWidget):
                     (isinstance(self.active_module, RemoteDialog) and
                      (self.active_module.busy or self.active_module.aux_open)))
 
+    def update_fastremote_auth(self):
+        serial = self.devices.currentData()
+        observed = False
+        if not serial or self.direct.serial != serial:
+            self.fastremote_auth.clear()
+            self.fastremote_auth.hide()
+            self.home_remote.fastremote_summary = ''
+        else:
+            state = self.direct.state if self.direct.mode == 'native' else None
+            previous = self.fastremote_previously_authenticated and self.remote_probe_target == serial
+            observed = previous and self.fastremote_keys_recorded and state != 'unpaired'
+            message = authentication_summary(previous, state, observed)
+            self.fastremote_auth.setText(message)
+            self.fastremote_auth.show()
+            self.home_remote.fastremote_summary = message
+        if self.home_remote.native_keys_observed != observed:
+            self.home_remote.native_keys_observed = observed
+            self.home_remote.update_key_hints()
+        self.home_remote.update_connection_hint()
+
     def update_remote_transport(self):
+        self.update_fastremote_auth()
         direct = self.direct
         native = direct.mode == 'native'
         usable = bool(direct.host) and self.remote_transport_available()
         self.remote_connection_status.setText(direct.message if native else
-            'ADB · modo de respaldo' if direct.serial else 'Conecta una TV para utilizar el mando.')
-        self.remote_mode_badge.setText('FastRemote · conexión rápida' if native else 'ADB · modo de respaldo')
+            'ADB · modo activo' if direct.serial else 'Conecta una TV para utilizar el mando.')
+        self.remote_mode_badge.setText('FastRemote · conexión rápida' if native else 'ADB · modo activo')
         self.remote_mode_badge.setStyleSheet('color: #bceacb;' if native and direct.state == 'ready' else 'color: #e3c1a2;')
         self.remote_mode_button.setText('Cambiar a ADB' if native else 'Usar FastRemote')
         self.remote_mode_button.setEnabled(usable)
@@ -795,6 +848,9 @@ class RibbonTV(QWidget):
                    'launchers': LaunchersDialog, 'screenshots': ScreenshotsDialog, 'backups': BackupsDialog}
         self.poll.stop()
         dialog = classes[key](self.adb, serial, self)
+        if key == 'screenshots':
+            dialog.set_capture_status(self.capabilities.screenshots)
+            dialog.capability_changed.connect(self.capture_status_changed)
         # Reuse validated dialog logic, including its guarded done() methods.
         dialog.setModal(False)
         dialog.setWindowFlags(Qt.WindowType.Widget)
@@ -870,7 +926,95 @@ class RibbonTV(QWidget):
         self.animation_card.update_values(overview.animations)
         self.footer_resolution.setText('Pantalla: ' + (overview.resolution or '—'))
 
+    def capture_status_changed(self, serial, status):
+        if serial != self.devices.currentData():
+            return
+        self.capabilities = replace(self.capabilities, screenshots=status)
+        label, hint = {
+            CapabilityStatus.UNKNOWN: ('Capturar\npantalla', 'Captura sin verificar'),
+            CapabilityStatus.UNAVAILABLE: ('Reintentar\ncaptura', 'Captura no disponible. Puedes reintentar.'),
+            CapabilityStatus.POSSIBLY_PROTECTED: ('Posible\nprotección', 'Posible contenido protegido en el último intento. Puedes reintentar.'),
+            CapabilityStatus.AVAILABLE: ('Captura\ndisponible', 'La última captura fue válida. Se comprobará de nuevo en cada intento.'),
+        }[status]
+        self.screenshots_button.setText(label)
+        self.screenshots_button.setToolTip(hint)
+        self.screenshots_button.setAccessibleName(hint)
+
+    def open_remote_simulation(self):
+        dialog = RemoteVerificationDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+
+    def display_remote_evidence(self, evidence):
+        self.capabilities = replace(self.capabilities, remote_control=evidence.status)
+        record = self.registry_settings.value('navigation/' + evidence.identity, '') if evidence.identity else ''
+        verified = verified_adb_keys(evidence, record)
+        self.home_remote.set_verified_adb_keys(verified)
+        details = [evidence.reason]
+        if len(verified) == 26:
+            details.append('ADB · 26 de 26 botones con respuesta observada. Avance y retroceso comprobados '
+                           'en la vista previa de YouTube.')
+        elif verified:
+            details.append('Derecha e izquierda verificadas por ADB en Projectivy. Resto de botones sin verificar.')
+        elif evidence.status is CapabilityStatus.PASSIVE_COMPATIBLE:
+            details.append('Pulsaciones sin verificar por ADB.')
+        if evidence.text_advertised:
+            details.append('Android anuncia entrada de texto.')
+
+        message = ' '.join(details)
+        self.remote_diagnostic.setText(message)
+        self.remote_diagnostic.setVisible(bool(message))
+        self.home_remote.passive_diagnostic = message
+        self.home_remote.update_connection_hint()
+
+    def check_remote_capabilities(self):
+        self.remote_probe.cancel()
+        self.clear_fastremote_diagnostic()
+        serial = self.devices.currentData()
+        self.remote_probe_target = serial
+        if not serial or not self.adb or self.closing:
+            self.display_remote_evidence(RemoteEvidence(reason=''))
+            return
+        self.display_remote_evidence(RemoteEvidence(reason='Consultando requisitos del mando ADB…'))
+        self.remote_probe.start(self.adb, ['-s', serial, 'shell', REMOTE_READ], 10000)
+
+    def remote_probe_finished(self, result):
+        if self.closing or not self.remote_probe_target or self.remote_probe_target != self.devices.currentData():
+            return
+        evidence = parse_remote_evidence(result.text) if result.ok and not result.error_text.strip() else RemoteEvidence()
+        self.display_remote_evidence(evidence)
+        status, summary = diagnose_fastremote(self.remote_probe_target, evidence)
+        self.capabilities = replace(self.capabilities, fast_remote=status)
+        reference = authentication_reference(self.remote_probe_target, evidence)
+        self.fastremote_previously_authenticated = bool(
+            reference and self.registry_settings.value('fastremoteAuth/' + evidence.identity, '') == reference
+        )
+        self.fastremote_keys_recorded = bool(
+            self.fastremote_previously_authenticated and
+            self.registry_settings.value('fastremoteKeys25v1/' + evidence.identity, '') == reference
+        )
+        self.update_fastremote_auth()
+        self.fastremote_diagnostic.setText(summary)
+        self.fastremote_diagnostic.show()
+
+    def clear_fastremote_diagnostic(self):
+        self.fastremote_previously_authenticated = False
+        self.fastremote_keys_recorded = False
+        self.update_fastremote_auth()
+        self.capabilities = replace(self.capabilities, fast_remote=CapabilityStatus.UNKNOWN)
+        self.fastremote_diagnostic.clear()
+        self.fastremote_diagnostic.hide()
+
+    def reset_capabilities(self):
+        self.clear_fastremote_diagnostic()
+        self.remote_probe.cancel()
+        self.remote_probe_target = None
+        self.display_remote_evidence(RemoteEvidence(reason=''))
+        self.capabilities = default_capabilities()
+        self.capture_status_changed(self.devices.currentData(), CapabilityStatus.UNKNOWN)
+
     def clear_metrics(self, reset_history=False):
+        self.capabilities = replace(self.capabilities, performance_metrics=CapabilityStatus.UNKNOWN)
         self.previous_cpu = None
         target = self.devices.currentData()
         if reset_history or target != self.history_target:
@@ -904,6 +1048,7 @@ class RibbonTV(QWidget):
             if self.operation is None:
                 self.detect()
             return
+        self.check_remote_capabilities()
         self.refresh()
 
     def refresh_overview(self):
@@ -926,6 +1071,8 @@ class RibbonTV(QWidget):
             self.set_status('No se encontró ADB. Revisa platform-tools.', '#f87171')
             return
         self.operation = operation
+        if operation == 'snapshot':
+            self.snapshot_target = args[1]
         self.devices.setEnabled(False)
         # A diagnostic read must not make the home navigation unclickable.
         for button in self.module_buttons.values():
@@ -1098,6 +1245,8 @@ class RibbonTV(QWidget):
             self.last_device=self.devices.currentData()
             self.persist_records()
             self.render_saved()
+        self.reset_capabilities()
+        self.check_remote_capabilities()
         self.clear_metrics()
         self.refresh_button.setEnabled(bool(self.devices.currentData()))
         self.remote_button.setEnabled(bool(self.devices.currentData()))
@@ -1154,6 +1303,10 @@ class RibbonTV(QWidget):
         errors = result.error_text
         operation = self.operation
         self.end_operation()
+        if operation == 'snapshot' and self.snapshot_target != self.devices.currentData():
+            return
+        if operation == 'detect':
+            self.reset_capabilities()
         if operation == 'overview':
             if self.overview_target == self.devices.currentData():
                 try:
@@ -1226,6 +1379,7 @@ class RibbonTV(QWidget):
                 self.persist_records()
                 self.render_saved()
             self.home_remote.set_target(self.adb, selected)
+            self.check_remote_capabilities()
             states = [line.split() for line in output.splitlines() if len(line.split()) >= 2]
             unauthorized = sum(parts[1] == 'unauthorized' for parts in states)
             offline = sum(parts[1] == 'offline' for parts in states)
@@ -1247,11 +1401,13 @@ class RibbonTV(QWidget):
             else:
                 self.set_status('Sin dispositivos ADB autorizados', '#f87171')
         elif operation == 'snapshot':
-            try:
-                data = parse_snapshot(output)
-            except (KeyError, IndexError, ValueError, StopIteration):
+            status, data = detect_performance_metrics(output)
+            if data is None:
                 self.clear_metrics()
-                self.set_status('No se pudieron leer todas las métricas del dispositivo', '#fbbf24')
+                self.footer_updated.setText('Métricas no disponibles')
+                self.set_status('Lectura incompleta o inválida. Vuelve a actualizar.', '#fbbf24')
+            self.capabilities = replace(self.capabilities, performance_metrics=status)
+            if data is None:
                 return
             now = time.monotonic()
             target = self.devices.currentData()
@@ -1280,7 +1436,7 @@ class RibbonTV(QWidget):
             self.header_endpoint.setText(target or 'Sin TV seleccionada')
             self.model_info.setText(f'{data.model} · Android {data.android}')
             self.footer_updated.setText('Última lectura: ' + datetime.now().strftime('%H:%M:%S'))
-            self.set_status('Dispositivo conectado · Datos actualizados', '#4ade80')
+            self.set_status('Dispositivo conectado · Métricas verificadas', '#4ade80')
             self.direct.adb_health(target, True)
             self.notice.clear()
             QTimer.singleShot(0, self.refresh_overview)
@@ -1306,6 +1462,7 @@ class RibbonTV(QWidget):
         self.pending_section = None
         self.poll.stop()
         self.runner.cancel()
+        self.remote_probe.cancel()
         self.home_remote.runner.cancel()
         self.home_remote.keys.cancel()
         self.direct.close()
@@ -1318,6 +1475,15 @@ if __name__ == '__main__':
     theme = ROOT / 'theme.qss'
     if theme.is_file():
         app.setStyleSheet(theme.read_text(encoding='utf-8'))
-    window = RibbonTV()
+    smoke = '--smoke-test' in sys.argv
+    window = RibbonTV(offline=smoke)
+    if smoke:
+        from core.native_remote import load_backend
+        load_backend()
+        if (not theme.is_file() or window.windowIcon().pixmap(32, 32).isNull()
+                or not window.adb or not Path(window.adb).is_file()):
+            sys.exit(2)
+        window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        QTimer.singleShot(500, window.close)
     window.show()
     sys.exit(app.exec())

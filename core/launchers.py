@@ -82,15 +82,61 @@ def parse_inventory(text):
     return inspect(values.__getitem__)
 
 
-def switch(run, baseline, target):
+ROLE_READ = 'dumpsys role | grep -A 1 "name=android.app.role.HOME"'
+GOOGLE_READ = 'dumpsys package ' + GOOGLE + ' | grep "User 0: ce"'
+DISABLE_GOOGLE = 'pm disable-user --user 0 ' + GOOGLE
+
+
+def projectivy_role(run):
+    return run(ROLE_READ).strip().split() == ['name=android.app.role.HOME', 'holders=' + PROJECTIVY]
+
+
+def google_mode(run):
+    rows = [x for x in run(GOOGLE_READ).splitlines() if 'ceDataInode=0 ' not in x and 'installed=true' in x]
+    modes = re.findall(r'\benabled=(\d+)\b', rows[0]) if len(rows) == 1 else []
+    return modes[0] if len(modes) == 1 else None
+
+
+def recovery_path(identity):
+    from core.optimizer import backup_path
+    return backup_path(identity).parent.parent / 'launchers' / (identity + '.txt')
+
+
+def can_restore(identity):
+    if not identity:
+        return False
+    try:
+        return recovery_path(identity).read_bytes() == (identity + '\n' + ALTERNATIVE + '\n3').encode()
+    except (OSError, ValueError):
+        return False
+
+
+def save_home(run, state):
+    if not (state.current == canonical(ALTERNATIVE) and GOOGLE in state.disabled
+            and state.current in state.homes and projectivy_role(run) and google_mode(run) == '3'):
+        raise RuntimeError('No se confirmó el estado original de Google y Projectivy.')
+    path = recovery_path(state.identity)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with path.open('xb') as stream:
+            stream.write((state.identity + '\n' + ALTERNATIVE + '\n3').encode())
+    if not can_restore(state.identity):
+        raise RuntimeError('No se pudo validar el respaldo del inicio.')
+
+
+def switch(run, baseline, target, *, backed=False, restore=False):
     """Switch only the known Google/Projectivy pair. Never disable any other package."""
     if target not in (ORIGINAL, ALTERNATIVE) or not baseline.supported:
         raise ValueError('Cambio no permitido para este dispositivo.')
+    if restore and (target != ALTERNATIVE or not can_restore(baseline.identity)):
+        raise ValueError('No hay respaldo válido para restaurar el inicio.')
     want = canonical(target)
     state = inspect(run)
-    if not state.supported or state.identity != baseline.identity or state.current != baseline.current:
+    if not state.supported or state.identity != baseline.identity or state.current != baseline.current or state.disabled != baseline.disabled:
         raise RuntimeError('Cambió el dispositivo o el inicio activo. Actualiza el diagnóstico.')
-    if want == state.current:
+    if restore and (GOOGLE in state.disabled or google_mode(run) != '1'):
+        raise RuntimeError('El estado de Google cambió desde que se guardó el inicio.')
+    if want == state.current and not restore:
         return state, 'El launcher ya es el predeterminado. No se modificó nada.'
     if not {GOOGLE, PROJECTIVY} <= state.installed:
         raise RuntimeError('Deben estar instalados ambos launchers.')
@@ -109,6 +155,8 @@ def switch(run, baseline, target):
     try:
         if target == ORIGINAL:
             if GOOGLE in state.disabled:
+                if backed:
+                    save_home(run, state)
                 write('pm enable --user 0 ' + GOOGLE)
         else:
             if PROJECTIVY in state.disabled or want not in state.homes:
@@ -119,41 +167,29 @@ def switch(run, baseline, target):
         launched = write('am start -W --user 0 -n ' + target)
         if not re.search(r'(?im)^Status:\s*ok\s*$', launched):
             raise RuntimeError('Android no confirmó el inicio de la interfaz alternativa.')
-        # Some vendor versions reject set-home-activity, or accept it without changing priority.
-        try:
-            write('cmd package set-home-activity --user 0 ' + target)
-        except RuntimeError:
-            guard()  # Never fall through if identity or connection changed.
+        response = write('cmd package set-home-activity --user 0 ' + target)
+        if restore:
+            if (target != ALTERNATIVE or not can_restore(state.identity)
+                    or response.strip() != 'Success' or not projectivy_role(run)
+                    or google_mode(run) != '1' or want not in components(run(QUERY))
+                    or components(run(RESOLVE)) not in ((want,), (canonical(ORIGINAL),))):
+                raise RuntimeError('No se confirmó un retorno seguro a Projectivy.')
+            write(DISABLE_GOOGLE)
         guard()
-        if want not in components(run(QUERY)):
-            raise RuntimeError('La interfaz alternativa dejó de estar disponible.')
-        if components(run(RESOLVE)) != (want,) and target == ALTERNATIVE:
-            # User explicitly confirms this possibility in the UI. Original must still be active.
-            if components(run(RESOLVE)) != (canonical(ORIGINAL),):
-                raise RuntimeError('Inicio actual inesperado; no se desactivará Google.')
-            write('pm disable-user --user 0 ' + GOOGLE)
         final = inspect(run)
         if final.identity != baseline.identity or final.user != '0' or final.current != want or want not in final.homes:
             raise RuntimeError('No se pudo verificar el nuevo launcher predeterminado.')
+        if restore:
+            if GOOGLE not in final.disabled or google_mode(run) != '3' or not projectivy_role(run):
+                raise RuntimeError('Restauración del inicio sin confirmar.')
+            recovery_path(state.identity).unlink()
         return final, 'Launcher predeterminado cambiado y verificado. Prueba el botón Home del control.'
     except Exception as exc:
         if not changed:
             raise
-        # Restore a usable Google HOME on partial failure, not an arbitrary vendor state.
-        try:
-            guard()
-            run('pm enable --user 0 ' + GOOGLE)
-            guard()
-            try:
-                run('cmd package set-home-activity --user 0 ' + ORIGINAL)
-            except RuntimeError:
-                guard()
-            recovered = inspect(run)
-            if recovered.identity != baseline.identity or recovered.current != canonical(ORIGINAL):
-                raise RuntimeError('No se confirmó Google como inicio.')
-        except Exception as recovery:
-            raise RuntimeError(f'{exc}\nNo se pudo verificar la recuperación: {recovery}. Usa el comando de emergencia tras reconectar la misma TV.') from exc
-        raise RuntimeError(f'{exc}\nSe recuperó el launcher original de Google y se verificó como inicio.') from exc
+        # Both launchers remain installed. Do not force a second HOME change
+        # when the firmware denied the request or the result is uncertain.
+        raise RuntimeError(f'{exc}\nActualiza el inicio para comprobar el resultado. Comprueba el estado de Google antes de repetir.') from exc
 
 ALL_HOME_QUERY = 'cmd package query-activities --brief --query-flags 512 --user 0 ' + HOME
 LAUNCHER_READ = INVENTORY_READ + ' && echo @@ALL_HOME@@ && ( ' + ALL_HOME_QUERY + ' || true )'

@@ -52,6 +52,8 @@ with TemporaryDirectory() as tmp, patch.object(QTimer,'singleShot'), patch(
     w=RibbonTV();w.poll.stop();w.adb='fake-adb';w.show()
     w.devices.blockSignals(True);w.devices.addItem(serial,serial);w.devices.blockSignals(False)
     w.home_remote.set_target(w.adb,serial)
+    assert w.direct.mode == "adb" and not remotes
+    w.direct.toggle()
     d=w.direct;ready(d)
     assert remotes[0].monitor_count==1
     assert w.home_remote.send('up','Up')

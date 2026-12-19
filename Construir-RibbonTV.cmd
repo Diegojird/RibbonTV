@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo === RibbonTV v0.9.0-beta.1 - Obsidian Cinema ===
+echo === RibbonTV v0.9.0-beta.2 - Obsidian Cinema ===
 where py >nul 2>&1
 if %errorlevel%==0 (set "PY=py -3") else (set "PY=python")
 %PY% --version || goto :error
@@ -22,14 +22,8 @@ if not exist "platform-tools\adb.exe" (
 
 call ".build-venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean RibbonTV.spec || goto :error
 if not exist "dist\RibbonTV\RibbonTV.exe" goto :error
-xcopy /E /I /Y "platform-tools" "dist\RibbonTV\platform-tools" >nul || goto :error
-if not exist "dist\RibbonTV\platform-tools\adb.exe" goto :error
-
-echo.
-echo EXITO: dist\RibbonTV\RibbonTV.exe
-echo ADB incluido: dist\RibbonTV\platform-tools\adb.exe
-echo Copia TODA la carpeta dist\RibbonTV para distribuirla.
-pause
+call ".build-venv\Scripts\python.exe" empaquetar_beta2.py || goto :error
+echo EXITO: dist\RibbonTV-v0.9.0-beta.2-Windows-x64.zip
 exit /b 0
 :error
 echo.

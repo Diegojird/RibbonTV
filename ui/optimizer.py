@@ -1,19 +1,20 @@
 """Read, preview, back up, apply and verify animation changes asynchronously."""
 import traceback
 
+from core.device_policy import observation_hint, record_observation, DevicePolicy, policy_read, split_policy, require_permission
 from PySide6.QtCore import QProcess, QTimer, Qt, QSize, QThread, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                                QPushButton, QComboBox,
                                QFrame, QGridLayout, QProgressBar)
-from ui.chrome import QMessageBox, QInputDialog
+from ui.chrome import QMessageBox
 from ui.cinema import AnimationDial, panel
 from ui.obsidian import ASSETS, ResponsiveRow, icon, glyph
 from core.optimizer import (KEYS, PROFILES, READ, parse_state, matches,
                             write_command, load_backup, save_backup, clear_backup)
 
 
-from core.maintenance import maintain
+from core.maintenance import DISK, maintain
 from core.adb import run_shell
 
 class MaintenanceWorker(QThread):
@@ -23,8 +24,12 @@ class MaintenanceWorker(QThread):
         self.adb, self.serial, self.identity, self.action = adb, serial, identity, action
     def run(self):
         try:
-            self.outcome.emit(maintain(lambda cmd: run_shell(self.adb,self.serial,cmd),
-                                      self.identity,self.action), False)
+            def command(cmd):
+                if cmd not in (READ, DISK):
+                    require_permission(lambda query: run_shell(self.adb, self.serial, query),
+                                       self.identity, self.action)
+                return run_shell(self.adb, self.serial, cmd)
+            self.outcome.emit(maintain(command, self.identity, self.action), False)
         except Exception as exc:
             self.outcome.emit(str(exc), True)
 
@@ -33,6 +38,7 @@ class OptimizerDialog(QDialog):
     def __init__(self, adb, serial, parent=None):
         super().__init__(parent)
         self.adb, self.serial = adb, serial
+        self.device_policy = DevicePolicy()
         self.state = None
         self.backup = None
         self.operation = None
@@ -40,7 +46,6 @@ class OptimizerDialog(QDialog):
         self.intent = None
         self.target = None
         self.expected_identity = None
-        self.confirmed_identity = None
         self.setProperty('optimizerSurface', True)
         families = QFontDatabase().families()
         font = next((name for name in ('Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'DejaVu Sans')
@@ -108,7 +113,7 @@ class OptimizerDialog(QDialog):
         self.identity_label, self.identity_detail = self.info_row(diagnostic_layout, 'identity', 'Identificación')
         self.read_button = self.action('Actualizar diagnóstico', 'refresh')
         diagnostic_layout.addWidget(self.read_button)
-        self.detail_row = ResponsiveRow(threshold=720)
+        self.detail_row = ResponsiveRow(threshold=960)
         self.detail_row.add(profiles, 1)
         self.detail_row.add(diagnostics, 1)
         layout.addWidget(self.detail_row)
@@ -138,12 +143,13 @@ class OptimizerDialog(QDialog):
             button.clicked.connect(lambda checked=False,a=action:self.maintenance(a))
             box.addLayout(row)
             box.addWidget(button)
+            button.setProperty('action', action)
             self.maintenance_buttons.append(button)
             maintenance_cards.addWidget(frame, 1)
         maintenance_layout.addLayout(maintenance_cards)
         layout.addWidget(maintenance)
 
-        note = QLabel('No se detienen ni se desactivan servicios. El respaldo original se conserva en este Windows hasta restaurarlo y verificarlo.')
+        note = QLabel('Cada acción requiere permiso y confirmación. Se respaldan las animaciones antes del primer cambio.')
         note.setWordWrap(True)
         note.setObjectName('muted')
         layout.addWidget(note)
@@ -241,16 +247,22 @@ class OptimizerDialog(QDialog):
 
     def controls(self):
         idle = self.operation is None and self.maintenance_worker is None
+        writable = idle and self.device_policy.allow_settings_changes
         for button in self.maintenance_buttons:
-            button.setEnabled(idle and bool(self.state and self.state[0] and self.state[3] == 'android_id'))
-        self.apply_button.setEnabled(idle and self.state is not None and self.state[0] is not None)
-        self.restore_button.setEnabled(idle and self.state is not None and self.state[0] is not None and self.backup is not None)
+            button.setEnabled(idle and self.device_policy.permits(button.property('action')) and bool(self.state and self.state[0] and self.state[3] == 'android_id'))
+        if self.state:
+            self.apply_button.setToolTip(observation_hint(self.state[0], 'apply'))
+            self.restore_button.setToolTip(observation_hint(self.state[0], 'restore'))
+        self.apply_button.setEnabled(writable and self.state is not None and self.state[0] is not None)
+        self.restore_button.setEnabled(writable and self.state is not None and self.state[0] is not None and self.backup is not None)
         self.read_button.setEnabled(idle)
-        self.profile.setEnabled(idle)
+        self.profile.setEnabled(writable)
         self.close_button.setEnabled(idle or self.operation == "read")
         self.close_button.setText("Cancelar lectura y volver" if self.operation == "read" else "Volver al Dashboard")
 
     def maintenance(self, action):
+        if not self.device_policy.permits(action):
+            return
         if self.operation is not None or self.maintenance_worker is not None or not self.state or not self.state[0] or self.state[3] != 'android_id':
             return
         if action == 'profile':
@@ -260,7 +272,7 @@ class OptimizerDialog(QDialog):
         title = 'Limpiar caché' if action == 'cache' else 'Gestionar almacenamiento'
         note = ('Android intentará liberar hasta 512 MiB adicionales de caché elegible. No se borran cuentas, datos de aplicaciones ni paquetes. Puede que no se libere espacio.' if action == 'cache' else
                 'Se abrirán los ajustes de almacenamiento de la TV. Podrás revisar las aplicaciones. RibbonTV no eliminará archivos.')
-        if QMessageBox.question(self,title,note) != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, title, note, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         self.maintenance_worker = MaintenanceWorker(self.adb,self.serial,self.state[0],action,self)
         self.maintenance_worker.outcome.connect(self.maintenance_outcome, Qt.ConnectionType.QueuedConnection)
@@ -283,6 +295,14 @@ class OptimizerDialog(QDialog):
         self.status.setStyleSheet(f'color: {color};')
 
     def start(self, operation, command):
+        if operation == 'write':
+            if (not self.device_policy.allow_settings_changes or self.intent not in ('apply', 'restore')
+                    or self.expected_identity != self.device_policy.identity or command != write_command(self.target)):
+                return
+        elif operation in ('read', 'preflight', 'verify') and command == READ:
+            command = policy_read(READ)
+        else:
+            return
         if self.process is not None:
             self.fail('Ya existe una operación activa.')
             return
@@ -312,12 +332,15 @@ class OptimizerDialog(QDialog):
     def refresh(self):
         if self.operation is None:
             self.state = None
+            self.device_policy = DevicePolicy()
             self.clear_visuals()
             self.intent = None
             self.message('Leyendo configuración…', '#94a3b8')
             self.start('read', READ)
 
     def apply(self):
+        if not self.device_policy.allow_settings_changes:
+            return
         if self.operation is not None or not self.state or not self.state[0]:
             return
         profile = self.profile.currentText()
@@ -332,6 +355,8 @@ class OptimizerDialog(QDialog):
         self.begin_change('apply', target)
 
     def restore(self):
+        if not self.device_policy.allow_settings_changes:
+            return
         if self.operation is not None or not self.state or not self.state[0] or self.backup is None:
             return
         if QMessageBox.question(self, 'Restaurar animaciones', '¿Restaurar exactamente los valores guardados antes del primer cambio?',
@@ -341,20 +366,10 @@ class OptimizerDialog(QDialog):
         self.begin_change('restore', dict(self.backup))
 
     def begin_change(self, intent, target):
-        identity, _, _, method, serial = self.state
-        if not identity:
+        if not self.device_policy.allow_settings_changes:
             return
-        if method == 'serial' and self.confirmed_identity != identity:
-            entered, accepted = QInputDialog.getText(self, 'Verificar número de serie',
-                'Se necesita verificar el número de serie interno de Android. Escribe el S/N de '
-                'Información del producto de tu TV. Si es distinto al interno, no podremos '
-                'verificarlo por este método. Se compara localmente y no se guarda.')
-            if not accepted:
-                return
-            if entered.strip().upper() != serial:
-                self.message('El número de serie no coincide. No se modificó nada.', '#f87171')
-                return
-            self.confirmed_identity = identity
+        if not self.state or self.state[3] != 'android_id' or self.state[0] != self.device_policy.identity:
+            return
         self.intent, self.target, self.expected_identity = intent, target, self.state[0]
         self.message('Verificando dispositivo antes de cambiar…', '#94a3b8')
         self.start('preflight', READ)
@@ -376,7 +391,7 @@ class OptimizerDialog(QDialog):
         if method == 'android_id':
             self.set_info(self.identity_label, self.identity_detail, 'Android ID válido', '', '#8ce0ab')
         elif method == 'serial':
-            self.set_info(self.identity_label, self.identity_detail, 'Serie alternativa', 'Verifica el S/N al aplicar o restaurar.', '#e8bd8c')
+            self.set_info(self.identity_label, self.identity_detail, 'Serie alternativa', 'Solo lectura. Se requiere Android ID.', '#e8bd8c')
         else:
             self.set_info(self.identity_label, self.identity_detail, 'Solo lectura', 'No se encontró una identidad verificable.', '#e8bd8c')
 
@@ -408,7 +423,7 @@ class OptimizerDialog(QDialog):
             err = bytes(process.readAllStandardError()).decode(errors='replace').strip()
             self.release_process()
             if code != 0 or status != QProcess.ExitStatus.NormalExit:
-                self.fail(err or out.strip() or 'Error de ADB.')
+                self.fail(err or 'Error de ADB.')
                 return
         except Exception as exc:
             traceback.print_exc()
@@ -419,7 +434,12 @@ class OptimizerDialog(QDialog):
                 self.message('Verificando los valores aplicados…', '#94a3b8')
                 self.start('verify', READ)
                 return
+            out, policy = split_policy(out)
             state = parse_state(out)
+            self.device_policy = policy.bound(state[0])
+            if op == 'preflight' and (not self.device_policy.allow_settings_changes
+                                      or not matches(state[1], self.state[1])):
+                raise ValueError('Cambió el permiso o la configuración de animaciones.')
             identity, values, _, method, _ = state
             if op in ('preflight', 'verify') and (not identity or identity != self.expected_identity):
                 raise ValueError('Cambió la identidad del dispositivo; operación bloqueada.')
@@ -428,6 +448,8 @@ class OptimizerDialog(QDialog):
             if op == 'preflight':
                 if self.intent == 'apply':
                     save_backup(identity, values)
+                    if load_backup(identity) is None:
+                        raise ValueError('No se pudo verificar el respaldo.')
                 elif backup is None or not matches(backup, self.target):
                     raise ValueError('El respaldo cambió o ya no existe.')
                 self.message('Respaldo verificado. Aplicando cambios…', '#94a3b8')
@@ -436,6 +458,7 @@ class OptimizerDialog(QDialog):
             if op == 'verify':
                 if not matches(values, self.target):
                     raise ValueError('Los valores leídos no coinciden con el perfil solicitado.')
+                record_observation(identity, self.intent)
                 if self.intent == 'restore':
                     clear_backup(identity)
                     self.display(state, None)
@@ -446,8 +469,8 @@ class OptimizerDialog(QDialog):
             else:
                 if not identity:
                     self.message('Diagnóstico actualizado en modo de solo lectura. No se encontró una identidad válida; no se permiten cambios.', '#fbbf24')
-                elif method == 'serial':
-                    self.message('Diagnóstico actualizado. Verifica el número de serie de la TV al aplicar o restaurar.', '#fbbf24')
+                elif not self.device_policy.actions:
+                    self.message('Diagnóstico actualizado. Modo de solo lectura.', '#fbbf24')
                 else:
                     self.message('Diagnóstico actualizado. No se modificó nada.')
         except Exception as exc:

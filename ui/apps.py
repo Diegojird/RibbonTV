@@ -9,14 +9,21 @@ from PySide6.QtWidgets import (
 from ui.chrome import QMessageBox
 from ui.cinema import panel, AppTileDelegate, app_name, app_icon_name
 from ui.obsidian import ResponsiveRow, icon
-from core.apps import INVENTORY, parse_inventory, action_args, confirmed_args, action_result
+from core.apps import INVENTORY, verification_read, action_args, policy_confirmed_args, action_result
 from core.adb import result_from_output
+from core.capabilities import detect_inventory_capabilities, default_capabilities
+from dataclasses import replace
+from core.device_policy import observation_hint, record_observation, DevicePolicy, policy_read, split_policy
+
+READ_ONLY = 'Solo lectura. No se ha verificado el permiso para modificar aplicaciones.'
 
 
 class AppsDialog(QDialog):
     def __init__(self, adb, serial, parent=None):
         super().__init__(parent)
         self.adb, self.serial = adb, serial
+        self.device_policy = DevicePolicy()
+        self.capabilities = default_capabilities()
         self.packages = []
         self.operation = None
         self.timed_out = False
@@ -175,9 +182,8 @@ class AppsDialog(QDialog):
         browser.add(frame, 3)
         browser.add(inspector, 1)
         layout.addWidget(browser, 1)
-        note = QLabel('Apps de usuario: gestión completa si no están protegidas. Netflix, YouTube y Prime Video del sistema: '
-                      'solo detener, activar o desactivar con confirmación. Android/TCL esenciales, launchers y Moonlight '
-                      'permanecen protegidos. Desinstalar puede borrar datos.')
+        note = QLabel('Consultar paquetes no autoriza cambios. Los componentes esenciales, los launchers '
+                      'y Moonlight permanecen protegidos.')
         note.setObjectName('muted')
         note.setWordWrap(True)
         safety, safety_box = panel('Protección de aplicaciones', 'shield', radius=13)
@@ -253,9 +259,12 @@ class AppsDialog(QDialog):
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         self.table.setRowCount(len(visible))
+        policy = self.device_policy
         for row, p in enumerate(visible):
             access = {'user': 'Editable', 'media': 'Gestión limitada', 'protected': 'Solo lectura'}[p.scope]
-            status = ('Desactivada' if p.disabled else 'Activada') + (' · ' + access if p.scope != 'user' else '')
+            if not policy.allow_package_changes:
+                access = 'Protegida' if not p.editable else 'Solo lectura'
+            status = ('Desactivada' if p.disabled else 'Activada') + (' · ' + access if access != 'Editable' else '')
             tile = QListWidgetItem(app_name(p.name))
             tile.setData(Qt.ItemDataRole.UserRole, p.name)
             tile.setData(Qt.ItemDataRole.UserRole + 1, status)
@@ -303,8 +312,17 @@ class AppsDialog(QDialog):
                 'media': 'Puedes detenerla, activarla o desactivarla. No se permite desinstalarla.',
                 'user': 'Desactivar conserva los datos. Desinstalar puede borrarlos.',
             }[p.scope])
+            if p.editable and not any(self.device_policy.permits(a) and p.can_apply(a) for a in p.permissions):
+                self.app_scope.setText('Solo lectura')
+                self.app_scope.setStyleSheet('')
+                self.app_hint.setText(READ_ONLY)
         for action, button in self.buttons.items():
-            allowed = bool(self.operation is None and p is not None and p.can_apply(action))
+            allowed = bool(
+                self.device_policy.permits(action)
+                and self.operation is None
+                and p is not None
+                and p.can_apply(action)
+            )
             button.setEnabled(allowed)
             if self.operation:
                 tooltip = 'Espera a que termine la operación actual.'
@@ -312,10 +330,12 @@ class AppsDialog(QDialog):
                 tooltip = 'Selecciona una aplicación.'
             elif action not in p.permissions:
                 tooltip = 'Acción bloqueada por las reglas de protección.'
+            elif not self.device_policy.permits(action):
+                tooltip = READ_ONLY
             elif not allowed:
                 tooltip = 'No disponible en el estado actual.'
             else:
-                tooltip = button.text() + ' la aplicación seleccionada.'
+                tooltip = button.text() + ' la aplicación seleccionada. ' + observation_hint(self.device_policy.identity, action, p.name)
             button.setToolTip(tooltip)
         self.refresh_button.setEnabled(self.operation is None)
 
@@ -326,6 +346,16 @@ class AppsDialog(QDialog):
     def start(self, operation, args):
         if self.operation is not None:
             return
+        if operation in ('inventory', 'preflight', 'verify'):
+            query = verification_read(*self.pending_action) if operation == 'verify' and self.pending_action else INVENTORY
+            if args != ['-s', self.serial, 'shell', policy_read(query)]:
+                return
+        else:
+            if not self.pending_action or operation != self.pending_action[1]:
+                return
+            if args != policy_confirmed_args(self.serial, self.pending_action[0], self.packages,
+                                             operation, self.device_policy):
+                return
         self.operation = operation
         self.timed_out = False
         self.update_buttons()
@@ -335,26 +365,34 @@ class AppsDialog(QDialog):
     def refresh(self):
         if self.operation is not None:
             return
+        self.device_policy = DevicePolicy()
+        self.capabilities = default_capabilities()
+        self.packages = []
+        self.render()
         self.set_status('Consultando paquetes…')
-        self.start('inventory', ['-s', self.serial, 'shell', INVENTORY])
+        self.start('inventory', ['-s', self.serial, 'shell', policy_read(INVENTORY)])
 
     def request_action(self, action):
         p = self.selected()
-        if self.operation is not None or p is None or not p.can_apply(action):
+        if (
+            not self.device_policy.permits(action)
+            or self.operation is not None
+            or p is None
+            or not p.can_apply(action)
+        ):
             return
-        if p.scope == 'media' or action in ('disable', 'uninstall'):
-            message = {
-                'stop': 'Detener cerrará la aplicación si está abierta. Podrás volver a abrirla.',
-                'disable': 'Desactivar oculta o inhabilita la aplicación para el usuario 0. No borra sus datos y se puede revertir con Activar.',
-                'enable': 'Activar volverá a habilitar esta aplicación para el usuario 0.',
-                'uninstall': 'Desinstalar para el usuario 0 puede borrar sus datos y ajustes. Quizá debas instalarla de nuevo.',
-            }[action]
-            if p.scope == 'media':
-                message += '\n\nEs una aplicación multimedia del sistema. No se eliminará del sistema.'
-            answer = QMessageBox.question(self, 'Confirmar operación', f'{app_name(p.name)} · {p.name}\n\n{message}\n\n¿Continuar?',
-                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        message = {
+            'stop': 'Detener cerrará la aplicación si está abierta. Podrás volver a abrirla.',
+            'disable': 'Desactivar oculta o inhabilita la aplicación para el usuario 0. No borra sus datos y se puede revertir con Activar.',
+            'enable': 'Activar volverá a habilitar esta aplicación para el usuario 0.',
+            'uninstall': 'Desinstalar para el usuario 0 puede borrar sus datos y ajustes. Quizá debas instalarla de nuevo.',
+        }[action]
+        if p.scope == 'media':
+            message += '\n\nEs una aplicación multimedia del sistema. No se eliminará del sistema.'
+        answer = QMessageBox.question(self, 'Confirmar operación', f'{app_name(p.name)} · {p.name}\n\n{message}\n\n¿Continuar?',
+                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         try:
             action_args(self.serial, p, action)
         except ValueError as error:
@@ -364,7 +402,7 @@ class AppsDialog(QDialog):
         # may have changed while the confirmation was open.
         self.pending_action = (p, action)
         self.set_status(f'Verificando permisos y estado de {app_name(p.name)}…')
-        self.start('preflight', ['-s', self.serial, 'shell', INVENTORY])
+        self.start('preflight', ['-s', self.serial, 'shell', policy_read(INVENTORY)])
 
     def on_timeout(self):
         self.timed_out = True
@@ -374,6 +412,8 @@ class AppsDialog(QDialog):
         self.timeout.stop()
         self.operation = None
         self.pending_action = None
+        self.device_policy = DevicePolicy()
+        self.capabilities = default_capabilities()
         self.packages = []
         self.render()
         self.set_status(message + ' Actualiza el inventario antes de continuar.', '#f87171')
@@ -392,11 +432,20 @@ class AppsDialog(QDialog):
             return
         result = result_from_output(raw_out, raw_err, code, exit_status == QProcess.ExitStatus.NormalExit)
         if self.timed_out or not result.ok:
-            self.fail('Tiempo de espera agotado. No se confirmó el estado.' if self.timed_out else result.error)
+            self.fail('Tiempo de espera agotado. No se confirmó el estado.' if self.timed_out else 'No se pudo confirmar el resultado de ADB.')
             return
         if operation in ('inventory', 'preflight', 'verify'):
             try:
-                self.packages = parse_inventory(result.text)
+                body, policy = split_policy(result.text)
+                if operation != 'inventory' and policy.identity != self.device_policy.identity:
+                    raise ValueError('Cambió la identidad o la autorización del dispositivo.')
+                body, _, evidence = body.partition("@@STOP@@")
+                self.device_policy = policy
+                self.packages, self.capabilities = detect_inventory_capabilities(
+                    body, self.capabilities
+                )
+                self.packages = [replace(p, protected=True) if p.name in policy.protected else p
+                                 for p in self.packages]
             except ValueError as error:
                 self.fail(str(error))
                 return
@@ -404,7 +453,13 @@ class AppsDialog(QDialog):
             if operation == 'preflight' and self.pending_action:
                 baseline, action = self.pending_action
                 try:
-                    args = confirmed_args(self.serial, baseline, self.packages, action)
+                    args = policy_confirmed_args(
+                        self.serial,
+                        baseline,
+                        self.packages,
+                        action,
+                        self.device_policy,
+                    )
                 except ValueError as error:
                     self.pending_action = None
                     self.set_status(str(error), '#f87171')
@@ -414,18 +469,20 @@ class AppsDialog(QDialog):
             elif operation == 'verify' and self.pending_action:
                 baseline, action = self.pending_action
                 self.pending_action = None
-                message, ok = action_result(self.packages, baseline.name, action)
+                message, ok = action_result(self.packages, baseline.name, action, evidence)
+                if ok:
+                    record_observation(policy.identity, action, baseline.name)
                 self.set_status(message, '#4ade80' if ok else '#fbbf24')
             else:
                 self.pending_action = None
-                self.set_status('Inventario actualizado.', '#4ade80')
+                self.set_status('Inventario actualizado. ' + ('Cada acción requiere confirmación.' if self.device_policy.allow_package_changes else READ_ONLY), '#4ade80')
         else:
             combined = (result.text + '\n' + result.error_text).strip()
             if any(word in combined.casefold() for word in ('failure', 'exception', 'error', 'not allowed', 'denied')):
                 self.fail(combined)
                 return
             self.set_status('Comando recibido. Verificando el inventario de la TV…')
-            self.start('verify', ['-s', self.serial, 'shell', INVENTORY])
+            self.start('verify', ['-s', self.serial, 'shell', policy_read(verification_read(*self.pending_action))])
 
     def done(self, result):
         if self.operation not in (None, 'inventory'):

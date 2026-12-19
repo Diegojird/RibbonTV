@@ -1,6 +1,19 @@
 """Read-only ADB screenshot command and basic PNG envelope validation."""
 import struct
 
+# Filter on the TV. A secure display alone is not evidence of a secure layer.
+SECURE_LAYER_READ = (
+    "dumpsys SurfaceFlinger | grep -Eo "
+    "'^[[:space:]]*isSecure=true[[:space:]]+geomUsesSourceCrop=(true|false)' | head -n 1"
+)
+
+
+def has_secure_layer(output: str) -> bool:
+    return output.split() in (['isSecure=true', 'geomUsesSourceCrop=true'],
+                               ['isSecure=true', 'geomUsesSourceCrop=false'])
+
+
+
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 MAX_PNG_BYTES = 64 * 1024 * 1024
 MAX_PIXELS = 33_554_432

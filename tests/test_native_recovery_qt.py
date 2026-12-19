@@ -66,6 +66,8 @@ with TemporaryDirectory() as tmp, patch.object(QTimer,'singleShot'), patch(
     w.devices.addItem(serial,serial)
     w.devices.blockSignals(False)
     w.home_remote.set_target(w.adb,serial)
+    assert w.direct.mode == "adb" and not remotes
+    w.direct.toggle()
     wait_for(lambda:d.state=='ready')
     assert d.timer.interval()==8
     w.open_floating_remote()
@@ -120,6 +122,7 @@ with TemporaryDirectory() as tmp, patch.object(QTimer,'singleShot'), patch(
     # A new target cancels the old target's retry.
     remotes[-1].callback(False)
     d.select(other)
+    d.toggle()
     wait_for(lambda:d.state=='ready')
     assert remotes[-1].host=='192.168.0.138'
     count=len(remotes)

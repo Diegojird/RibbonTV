@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Entornos y archivos locales de RibbonTV
+.venv-audit/
+.build-venv/
+platform-tools/
+platform-tools-google.zip
+*.pem
+*.bak

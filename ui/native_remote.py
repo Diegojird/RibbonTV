@@ -150,11 +150,10 @@ class DirectRemote(QObject):
         self.stop_retry(reset=True)
         self.pair_requested = False
         self.host = host
-        self.mode = "native" if self.host else "adb"
-        self.state = "connecting" if self.host else "none"
-        self.message = "FastRemote · conectando…" if self.host else "ADB · modo de respaldo" if serial else "Conecta una TV para utilizar el mando."
+        # Selection is passive. Only an explicit toggle starts the native session.
+        self.mode = "adb"
+        self.schedule(self.session.select, self.host, False)
         self.changed.emit()
-        self.schedule(self.session.select, self.host)
 
     def toggle(self):
         if self.closed or self.closing or not self.host:

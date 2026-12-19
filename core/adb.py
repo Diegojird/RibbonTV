@@ -54,11 +54,12 @@ def result_from_output(stdout, stderr, exit_code, normal_exit=True):
 
 def run_shell(adb, serial, command):
     args = validate_args(['-s', serial, 'shell', command])
+    timeout = 30 if command.startswith(("am start -W ", "echo @@AUTH_DEVICE@@", "echo @@RIBBON_")) else 12
     try:
-        result = subprocess.run([adb, *args], capture_output=True, timeout=12,
+        result = subprocess.run([adb, *args], capture_output=True, timeout=timeout,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError('ADB no respondió en 12 segundos; verifica la conexión.') from exc
+        raise RuntimeError(f'ADB no respondió en {timeout} segundos; verifica la conexión.') from exc
     parsed = result_from_output(result.stdout, result.stderr, result.returncode)
     if not parsed.ok:
         raise RuntimeError(parsed.error)

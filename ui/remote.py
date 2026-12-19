@@ -9,6 +9,7 @@ from PySide6.QtCore import QSettings, Qt, Signal, QSize, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QGridLayout, QLabel, QPushButton,
     QHBoxLayout, QLineEdit, QFormLayout, QDialogButtonBox, QSizePolicy)
+from core.remote_capabilities import ADB_KEY_CONTEXT, NATIVE_KEY_CONTEXT
 from core.remote import (DEFAULT_SHORTCUTS, CATEGORIES, validate_shortcut,
     resolve_app_args, app_component, launch_app_args, validate_text, text_args, key_args)
 
@@ -90,12 +91,16 @@ class RemoteDialog(QDialog):
         self.direct = direct
         self.compact = compact
         self.floating = False
+        self.passive_diagnostic = ""
+        self.fastremote_summary = ""
         self.has_detach = detach is not None
         self.setWindowTitle('RibbonTV | Control remoto')
         self.resize(460, 520)
         self.setModal(not compact)
         self.buttons = []
         self.key_buttons = []
+        self.verified_adb_keys = frozenset()
+        self.native_keys_observed = False
         self.key_mode = False
         self.action_label = ''
         self.busy = False
@@ -166,6 +171,7 @@ class RemoteDialog(QDialog):
         def connect_key(button, action, label):
             button.remote_action = action
             button.setToolTip({'input':'Abrir selector de entradas de la TV por ADB', 'rewind':'Retroceder','play_pause':'Reproducir / pausar','forward':'Avanzar'}.get(action,label))
+            button.base_hint = button.toolTip()
             button.setAutoDefault(False)
             button.pressed.connect(lambda a=action, l=label: self.send(a, l))
             if action in ('up', 'down', 'left', 'right', 'vol_up', 'vol_down'):
@@ -334,7 +340,31 @@ class RemoteDialog(QDialog):
             self.direct.submit_pin(self.pin_input.text())
             self.pin_input.clear()
 
+    def set_verified_adb_keys(self, actions):
+        self.verified_adb_keys = frozenset(actions).intersection(ADB_KEY_CONTEXT)
+        self.update_key_hints()
+
+    def apply_key_hint(self, button, action):
+        detail = 'Sin verificar'
+        if self.using_native:
+            detail = 'Sin verificar en FastRemote'
+            if self.native_keys_observed and action in NATIVE_KEY_CONTEXT:
+                detail = 'Verificada por FastRemote · ' + NATIVE_KEY_CONTEXT[action]
+            elif action == 'input':
+                detail += ' · Se envía por ADB' + (' (verificada por ADB)' if action in self.verified_adb_keys else '')
+        elif action in self.verified_adb_keys:
+            detail = 'Verificada por ADB · ' + ADB_KEY_CONTEXT[action]
+        button.setToolTip(f'{button.base_hint} · {detail}')
+        button.setAccessibleDescription(detail)
+
+    def update_key_hints(self):
+        for button in self.key_buttons:
+            self.apply_key_hint(button, button.remote_action)
+        for dialog in self.aux_dialogs.values():
+            dialog.update_key_hints()
+
     def transport_changed(self):
+        self.update_key_hints()
         direct = self.direct
         native = self.using_native
         state = direct.state if direct else 'none'
@@ -350,11 +380,8 @@ class RemoteDialog(QDialog):
         connected = bool(self.serial and (state == 'ready' if native else self.adb))
         color = '#57df93' if connected else '#f87171'
         self.connection_indicator.setStyleSheet(f'color: {color}; font-size: 16px; background: transparent;')
-        self.connection_indicator.setToolTip(
-            (direct.message if native and direct else
-             'ADB · TV autorizada' if connected else 'Sin conexión a la TV') +
-            ('\nArrastra para mover · Clic derecho para opciones' if self.floating else ''))
-        self.connection_indicator.setAccessibleDescription('Conectado' if connected else 'Desconectado')
+        self.update_connection_hint()
+
         self.mode_button.setText('Usar ADB' if native else 'Usar FastRemote')
         self.connect_native_button.setVisible(native and state in ('error', 'missing'))
         self.pair_native_button.setVisible(native and state in ('unpaired', 'error'))
@@ -366,6 +393,18 @@ class RemoteDialog(QDialog):
         for shortcut in getattr(self, 'hotkeys', ()):
             shortcut.setEnabled(not pin_visible and not self.aux_open)
         self.set_busy(self.busy, self.key_mode)
+
+    def update_connection_hint(self):
+        direct = self.direct
+        native = self.using_native
+        connected = bool(self.serial and (direct.state == 'ready' if native else self.adb))
+        self.connection_indicator.setToolTip(
+            (direct.message if native and direct else
+             'ADB · TV autorizada' if connected else 'Sin conexión a la TV') +
+            ('\n' + self.passive_diagnostic if self.passive_diagnostic else '') +
+            ('\n' + self.fastremote_summary if self.fastremote_summary else '') +
+            ('\nArrastra para mover · Clic derecho para opciones' if self.floating else ''))
+        self.connection_indicator.setAccessibleDescription('Conectado' if connected else 'Desconectado')
 
     def set_floating(self, floating):
         self.floating = floating
@@ -433,6 +472,10 @@ class RemoteDialog(QDialog):
         if self.busy or (self.aux_open and (serial != self.serial or adb != self.adb)):
             return
         if serial != self.serial or adb != self.adb:
+            self.native_keys_observed = False
+            self.set_verified_adb_keys(())
+            self.passive_diagnostic = ""
+            self.fastremote_summary = ""
             self.keys.cancel()
             self.status.setStyleSheet('')
             self.status.setText('Listo para enviar comandos.' if serial else 'Conecta una TV para utilizar el mando.')

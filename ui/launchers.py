@@ -6,24 +6,36 @@ from ui.chrome import QMessageBox
 from ui.cinema import panel
 from PySide6.QtGui import QPixmap
 from ui.obsidian import ASSETS, picture, glyph, ResponsiveRow, icon
+from core.device_policy import observation_hint, record_observation, DevicePolicy, policy_read, split_policy, require_permission
 from core.launchers import (GOOGLE, PROJECTIVY, ORIGINAL, ALTERNATIVE, canonical,
-                            inspect, switch, run_shell, LAUNCHER_READ, parse_launcher_inventory, discovered_launchers)
+                            inspect, switch, run_shell, can_restore, DISABLE_GOOGLE, ROLE_READ, GOOGLE_READ, INVENTORY_COMMANDS, LAUNCHER_READ, parse_launcher_inventory, discovered_launchers)
 
 
 class LauncherWorker(QThread):
     result = Signal(object, str)
     failed = Signal(str)
 
-    def __init__(self, adb, serial, state=None, target=None, parent=None):
+    def __init__(self, adb, serial, state=None, target=None, parent=None, restore=False):
         super().__init__(parent)
+        self.restore = restore
         self.adb, self.serial, self.state, self.target = adb, serial, state, target
 
     def run(self):
         def command(cmd):
+            if cmd not in (*INVENTORY_COMMANDS, ROLE_READ, GOOGLE_READ):
+                require_permission(lambda probe: run_shell(self.adb, self.serial, probe),
+                                   self.state.identity, 'launcher')
+                if cmd == DISABLE_GOOGLE or cmd.startswith('pm enable '):
+                    require_permission(lambda probe: run_shell(self.adb, self.serial, probe),
+                                       self.state.identity, 'disable')
             return run_shell(self.adb, self.serial, cmd)
         try:
             if self.target:
-                state, message = switch(command, self.state, self.target)
+                state, message = switch(command, self.state, self.target, backed=True, restore=self.restore)
+                state = parse_launcher_inventory(run_shell(self.adb, self.serial, LAUNCHER_READ))
+                if state.identity != self.state.identity or state.current != canonical(self.target):
+                    raise RuntimeError('No se confirmó el inicio tras actualizar el inventario.')
+                record_observation(state.identity, self.target)
             else:
                 state, message = inspect(command), 'Inventario actualizado. No se modificó nada.'
             self.result.emit(state, message)
@@ -51,6 +63,7 @@ class LaunchersDialog(QDialog):
     def __init__(self, adb, serial, parent=None):
         super().__init__(parent)
         self.adb, self.serial = adb, serial
+        self.device_policy = DevicePolicy()
         self.state = None
         self.worker = None
         self.read_process = None
@@ -130,9 +143,8 @@ class LaunchersDialog(QDialog):
         self.launcher_actions[1].addWidget(self.original)
         self.refresh_button.setIcon(icon('refresh'))
         details_layout.itemAt(0).layout().addWidget(self.refresh_button)
-        note = QLabel('Solo se permite cambiar entre Google Android TV y Projectivy. No se desinstalan paquetes. '
-                      'Si Google conserva la prioridad, se desactiva solo su launcher tras verificar Projectivy. '
-                      'Una desconexión de ADB puede impedir recuperar automáticamente el inicio.')
+        note = QLabel('La consulta de actividades HOME permite identificar el inicio actual. '
+                      'Cambiarlo requiere autorización verificada para este dispositivo.')
         note.setWordWrap(True)
         note.setObjectName('muted')
         safety, safety_layout = panel('Seguridad del cambio', 'shield', radius=14)
@@ -186,27 +198,41 @@ class LaunchersDialog(QDialog):
     def controls(self):
         idle = self.worker is None and self.read_process is None
         state = self.state
-        ready = bool(idle and state and state.supported and {GOOGLE, PROJECTIVY} <= state.installed)
-        self.projectivy.setEnabled(bool(ready and state.current != canonical(ALTERNATIVE) and
+        ready = bool(self.device_policy.allow_launcher_changes and idle and state and state.supported and {GOOGLE, PROJECTIVY} <= state.installed
+                     and {canonical(ORIGINAL), canonical(ALTERNATIVE)} <= set(state.all_homes or state.homes))
+        needs_restore = bool(state and GOOGLE not in state.disabled and can_restore(state.identity))
+        self.projectivy.setEnabled(bool(ready and (not needs_restore or self.device_policy.permits('disable')) and (needs_restore or state.current != canonical(ALTERNATIVE)) and
                                         PROJECTIVY not in state.disabled and canonical(ALTERNATIVE) in state.homes))
-        self.original.setEnabled(bool(ready and state.current != canonical(ORIGINAL)))
+        self.original.setEnabled(bool(ready and state.current != canonical(ORIGINAL) and (GOOGLE not in state.disabled or self.device_policy.permits('disable'))))
         self.refresh_button.setEnabled(idle)
         self.close_button.setEnabled(self.worker is None)
         self.close_button.setText("Cancelar lectura y volver" if self.read_process is not None else "Volver al Dashboard")
 
     def request(self, target):
+        if not self.device_policy.allow_launcher_changes:
+            return
         if self.worker or self.read_process is not None or not self.state or not self.state.supported:
             return
-        text = ('Projectivy debe estar instalado. Si Google mantiene prioridad, se desactivará temporalmente '
-                'su launcher. Si ADB se desconecta, puede ser necesario reactivarlo manualmente.' if target == ALTERNATIVE else
+        if target not in (ORIGINAL, ALTERNATIVE) or not (
+                self.projectivy if target == ALTERNATIVE else self.original).isEnabled():
+            return
+        text = ('Se abrirá Projectivy y se solicitará seleccionarlo como inicio. Google seguirá habilitado.' if target == ALTERNATIVE else
                 'Se reactivará el launcher original de Google si está desactivado y se seleccionará como inicio. '
                 'Projectivy permanecerá instalado.')
+        restore = target == ALTERNATIVE and can_restore(self.state.identity)
+        if restore:
+            text = ('¿Restaurar el inicio guardado? Se comprobará Projectivy y se devolverá Google '
+                    'al estado desactivado que tenía antes del cambio. Si falla, revisa el inicio con ADB.')
+        elif target == ORIGINAL and GOOGLE in self.state.disabled:
+            text += ' Se guardará el estado de inicio para poder volver a Projectivy.'
         if QMessageBox.question(self, 'Confirmar cambio de inicio', text,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            self.start(target)
+            self.start(target, restore=restore)
 
-    def start(self, target=None):
+    def start(self, target=None, *, restore=False):
+        if target is not None and not self.device_policy.allow_launcher_changes:
+            return
         if self.worker is not None or self.read_process is not None:
             return
         self.status.setText('Verificando y cambiando inicio…' if target else 'Leyendo inventario…')
@@ -227,14 +253,14 @@ class LaunchersDialog(QDialog):
                 process.errorOccurred.connect(self.read_error)
                 self.controls()
                 self.read_timer.start(15000)
-                process.start(self.adb, ['-s', self.serial, 'shell', LAUNCHER_READ])
+                process.start(self.adb, ['-s', self.serial, 'shell', policy_read(LAUNCHER_READ)])
             except Exception as exc:
                 self.end_read(kill=True)
                 self.failure(str(exc))
                 self.controls()
             return
         try:
-            worker = LauncherWorker(self.adb, self.serial, self.state, target, self)
+            worker = LauncherWorker(self.adb, self.serial, self.state, target, self, restore=restore)
             self.worker = worker
             worker.result.connect(self.display, Qt.ConnectionType.QueuedConnection)
             worker.failed.connect(self.failure, Qt.ConnectionType.QueuedConnection)
@@ -280,7 +306,10 @@ class LaunchersDialog(QDialog):
             err = bytes(process.readAllStandardError()).decode(errors='replace').strip()
             if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
                 raise RuntimeError(err or 'ADB devolvió un error al consultar los launchers.')
-            self.display(parse_launcher_inventory(out), 'Inventario actualizado. No se modificó nada.')
+            body, policy = split_policy(out)
+            state = parse_launcher_inventory(body)
+            self.device_policy = policy.bound(state.identity)
+            self.display(state, 'Inventario actualizado. No se modificó nada.')
         except Exception as exc:
             self.failure(str(exc))
         finally:
@@ -289,10 +318,13 @@ class LaunchersDialog(QDialog):
 
     def display(self, state, message):
         self.state = state
+        self.projectivy.setToolTip(observation_hint(state.identity, ALTERNATIVE))
+        self.original.setToolTip(observation_hint(state.identity, ORIGINAL))
         active_pkg=state.current.split('/')[0] if state.current else None
         self.home.setText({PROJECTIVY:'Projectivy',GOOGLE:'Android TV (Google)'}.get(active_pkg,active_pkg or 'No determinado'))
         self.home.setToolTip(state.current or 'No determinado')
-        self.projectivy.setText('En uso' if active_pkg==PROJECTIVY else 'Usar Projectivy')
+        recovery = GOOGLE not in state.disabled and can_restore(state.identity)
+        self.projectivy.setText('Restaurar Projectivy' if recovery else 'En uso' if active_pkg == PROJECTIVY else 'Usar Projectivy')
         self.original.setText('En uso' if active_pkg==GOOGLE else 'Restaurar inicio Google')
         for card,label,package,target in zip(self.launcher_cards,self.launcher_states,(PROJECTIVY,GOOGLE),(ALTERNATIVE,ORIGINAL)):
             active = active_pkg == package
@@ -317,6 +349,8 @@ class LaunchersDialog(QDialog):
         lines.extend(['', 'Actividades HOME habilitadas:', *('• ' + home for home in state.homes),
                       '', 'Otras actividades HOME detectadas:', *('• '+home for home in state.all_homes if home not in state.homes)])
         self.inventory.setPlainText('\n'.join(lines))
+        if state.supported and not self.device_policy.allow_launcher_changes:
+            message += ' Solo lectura. No se ha verificado el permiso para cambiar el inicio.'
         self.status.setText(message if state.supported else message + ' Identidad, usuario o launcher no compatible: solo lectura.')
         self.status.setStyleSheet('color: #4ade80;' if state.supported else 'color: #fbbf24;')
 

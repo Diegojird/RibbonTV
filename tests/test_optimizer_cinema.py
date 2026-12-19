@@ -48,8 +48,13 @@ with patch.object(QTimer, 'singleShot'):
     assert dialog.recovery.text() == 'Disponible'
     assert '1.0 / 0.5 / 0.5' in dialog.recovery_values.text()
     assert dialog.identity_label.text() == 'Android ID válido'
-    assert dialog.apply_button.isEnabled() and dialog.restore_button.isEnabled()
-    assert all(b.isEnabled() for b in dialog.maintenance_buttons)
+    assert not dialog.apply_button.isEnabled() and not dialog.restore_button.isEnabled()
+    assert not any(b.isEnabled() for b in dialog.maintenance_buttons)
+    dialog.apply()
+    dialog.restore()
+    dialog.maintenance('cache')
+    dialog.start('write', 'blocked')
+    assert dialog.operation is None and dialog.maintenance_worker is None
     assert dialog.detail_row.row.direction() == QBoxLayout.Direction.LeftToRight
     dialog.resize(730, 820)
     app.processEvents()
@@ -72,6 +77,47 @@ with patch.object(QTimer, 'singleShot'):
     assert not dialog.apply_button.isEnabled() and not dialog.restore_button.isEnabled()
     assert dialog.identity_label.text() == '—'
     assert not dialog.grab().isNull()
+    import sys, tempfile, os
+    from PySide6.QtCore import QProcess
+    from ui.chrome import QMessageBox
+    sys.path.insert(0, 'tests')
+    from test_management import probe
+    from test_launchers import FakeTV
+    from core.optimizer import READ, load_backup
+    tv=FakeTV()
+    tv.id='abcdef1234567890'
+    auth=probe('test/fingerprint')
+    def complete(output):
+        p=dialog.process
+        with patch.object(p,'readAllStandardOutput',return_value=output.encode()), patch.object(p,'readAllStandardError',return_value=b''):
+            dialog.on_finished(p,0,QProcess.ExitStatus.NormalExit)
+    with tempfile.TemporaryDirectory() as root, patch.dict(os.environ,LOCALAPPDATA=root), patch.object(QProcess,'start') as start, patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes):
+        dialog.refresh()
+        complete(auth+tv(READ))
+        assert dialog.apply_button.isEnabled()
+        device=dialog.state[0]
+        dialog.profile.setCurrentIndex(0)
+        dialog.apply()
+        assert dialog.operation=='preflight'
+        complete(auth.replace('WRITE_SECURE_SETTINGS','MISSING')+tv(READ))
+        assert dialog.operation is None and load_backup(device) is None
+        assert not dialog.apply_button.isEnabled()
+        assert 'settings put' not in start.call_args.args[-1][-1]
+        dialog.refresh()
+        complete(auth+tv(READ))
+        dialog.apply()
+        complete(auth+tv(READ))
+        assert dialog.operation=='write' and load_backup(device)
+        assert 'settings put global' in start.call_args.args[-1][-1]
+        complete('')
+        complete(auth+tv(READ).replace('=0.5','=1.0'))
+        assert dialog.restore_button.isEnabled()
+        dialog.restore()
+        complete(auth+tv(READ).replace('=0.5','=1.0'))
+        assert dialog.operation=='write'
+        complete('')
+        complete(auth+tv(READ))
+        assert load_backup(device) is None and 'restaurada' in dialog.status.text()
     dialog.reject()
 """
         result = subprocess.run([sys.executable, '-c', code], cwd=ROOT,
